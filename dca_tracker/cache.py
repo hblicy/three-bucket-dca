@@ -3,15 +3,18 @@ from __future__ import annotations
 import json
 import logging
 import secrets
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from sqlite3 import Connection
 
 
 from . import performance, portfolio, rules, strategy
 from .db import connect, write_lock
 
 
-DASHBOARD_KEY = "dashboard:fmp-binance-invesco:v1"
+DASHBOARD_KEY = "dashboard:fmp-binance-invesco:v2"
 DASHBOARD_CACHE_MAX_AGE = timedelta(minutes=15)
+PERFORMANCE_CACHE_MAX_AGE = timedelta(minutes=15)
+TRADE_REVISION_KEY = "transactions:revision"
 STRATEGY_BTC_COST_KEY = "strategy_btc_cost"
 STRATEGY_BTC_COST_MAX_AGE = timedelta(days=1)
 STRATEGY_BTC_COST_ATTEMPT_KEY = "strategy_btc_cost_attempt"
@@ -28,8 +31,8 @@ def get_cache(key: str, max_age: timedelta | None = None) -> dict | None:
             updated_at = datetime.fromisoformat(row["updated_at"])
         except (TypeError, ValueError):
             return None
-        now = datetime.now(updated_at.tzinfo) if updated_at.tzinfo else datetime.now()
-        age = now - updated_at
+        # Older cache rows store the server's local time without an offset.
+        age = datetime.now(timezone.utc) - updated_at.astimezone(timezone.utc)
         if age < timedelta(0) or age > max_age:
             return None
     payload = json.loads(row["payload"])
@@ -39,7 +42,7 @@ def get_cache(key: str, max_age: timedelta | None = None) -> dict | None:
 
 def set_cache(key: str, payload: dict) -> None:
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    now = datetime.now().isoformat(timespec="seconds")
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     with write_lock(), connect() as conn:
         conn.execute(
             """
@@ -48,6 +51,27 @@ def set_cache(key: str, payload: dict) -> None:
             """,
             (key, raw, now),
         )
+
+
+def invalidate_trade_caches(conn: Connection) -> None:
+    keys = [DASHBOARD_KEY, *(performance_key(scope) for scope in PERFORMANCE_SCOPES)]
+    conn.executemany("DELETE FROM api_cache WHERE cache_key = ?", ((key,) for key in keys))
+    conn.execute(
+        "INSERT OR REPLACE INTO api_cache(cache_key, payload, updated_at) VALUES (?, ?, ?)",
+        (TRADE_REVISION_KEY, json.dumps({"revision": secrets.token_hex(16)}), datetime.now(timezone.utc).isoformat()),
+    )
+
+
+def _trade_revision() -> str | None:
+    state = get_cache(TRADE_REVISION_KEY)
+    return state["revision"] if state else None
+
+
+def _store_trade_cache(key: str, payload: dict, revision: str | None) -> None:
+    with write_lock():
+        # A transaction may have committed while market data was being fetched.
+        if _trade_revision() == revision:
+            set_cache(key, payload)
 
 
 def strategy_btc_cost() -> dict:
@@ -110,7 +134,7 @@ def build_dashboard() -> dict:
         "portfolio": summary,
         "monthly_plan": monthly_plan,
         "strategy_btc": strategy_btc_cost(),
-        "updated_at": datetime.now().isoformat(timespec="seconds"),
+        "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 
 
@@ -118,19 +142,45 @@ def build_performance(scope: str) -> dict:
     return performance.performance(scope)
 
 
+def refresh_dashboard() -> dict:
+    revision = _trade_revision()
+    dashboard = build_dashboard()
+    if not dashboard.get("has_errors"):
+        _store_trade_cache(DASHBOARD_KEY, dashboard, revision)
+    return dashboard
+
+
+def refresh_performance(scope: str) -> dict:
+    key = performance_key(scope)
+    revision = _trade_revision()
+    try:
+        data = build_performance(scope)
+    except Exception as exc:
+        logging.getLogger(__name__).exception("Performance refresh failed: scope=%s", scope)
+        data = _performance_error_payload(scope, exc)
+    if data.get("data_ok") is not False:
+        _store_trade_cache(key, data, revision)
+    else:
+        previous = get_cache(key)
+        if previous and previous.get("data_ok") is not False:
+            return {
+                **previous,
+                "data_ok": False,
+                "errors": data["errors"],
+                "cache": {**previous["cache"], "stale": True},
+            }
+    return {**data, "cache": {"key": key, "hit": False}}
+
+
 def refresh_all() -> dict:
     refresh_strategy_btc_cost()
-    dashboard = build_dashboard()
-    set_cache(DASHBOARD_KEY, dashboard)
+    dashboard = refresh_dashboard()
     perf_counts = {}
     perf_errors = {}
     for scope in PERFORMANCE_SCOPES:
-        try:
-            data = build_performance(scope)
-        except Exception as exc:
-            data = _performance_error_payload(scope, exc)
-            perf_errors[scope] = str(exc)
-        set_cache(performance_key(scope), data)
+        data = refresh_performance(scope)
+        if data.get("data_ok") is False:
+            perf_errors[scope] = "；".join(error["message"] for error in data["errors"]) or "估值数据不完整"
         perf_counts[scope] = len(data.get("series", []))
     return {
         "dashboard": bool(dashboard),
@@ -147,9 +197,9 @@ def _performance_error_payload(scope: str, exc: Exception) -> dict:
         "series": [],
         "data_ok": False,
         "errors": [{"asset": scope, "message": str(exc)}],
-        "updated_at": datetime.now().isoformat(timespec="seconds"),
+        "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 
 
 def performance_key(scope: str) -> str:
-    return f"performance:fmp-binance:v1:{scope.upper()}"
+    return f"performance:fmp-binance:v2:{scope.upper()}"

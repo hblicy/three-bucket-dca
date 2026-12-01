@@ -76,6 +76,26 @@ class UsIndexStrategyTest(unittest.TestCase):
                 self.assertEqual(trend["monthly_close"], expected)
                 self.assertEqual(trend["ma10m"], 99.0 if expected == 90.0 else 100.0)
 
+    def test_missing_month_end_close_refetches_within_normal_history_ttl(self):
+        available = self.confirmed_month_data()
+        waiting = available.iloc[:-1].copy()
+        waiting.loc[pd.Timestamp("2024-11-27"), "Close"] = 100.0
+        before_close = datetime(2024, 11, 29, 17, 59, tzinfo=timezone.utc)
+        with (
+            patch.dict(prices._HISTORY_CACHE, clear=True),
+            patch.object(prices, "_utc_now", return_value=before_close) as clock,
+            patch.object(prices, "_fetch_fmp_history", side_effect=[waiting, waiting, available]) as fetch,
+        ):
+            self.assertEqual(prices.monthly_trend("QQQM")["monthly_close"], 100.0)
+            clock.return_value = before_close + timedelta(minutes=1)
+            with self.assertRaisesRegex(RuntimeError, "等待 FMP 发布月末收盘价"):
+                prices.monthly_trend("QQQM")
+            checked_at, frame = prices._HISTORY_CACHE["QQQM"]
+            prices._HISTORY_CACHE["QQQM"] = checked_at - 61, frame
+            clock.return_value += timedelta(minutes=2)
+            self.assertEqual(prices.monthly_trend("QQQM")["monthly_close"], 90.0)
+            self.assertEqual(fetch.call_count, 3)
+
     def test_open_month_data_does_not_change_signal(self):
         data = self.confirmed_month_data()
         data.loc[pd.Timestamp("2024-12-12"), "Close"] = 120.0
@@ -169,7 +189,7 @@ class UsIndexStrategyTest(unittest.TestCase):
         now = datetime(2026, 8, 15, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
         daily_index = pd.date_range("2026-08-01", periods=2, freq="D")
         valid_daily_data = pd.DataFrame({"Close": [100.0, 101.0]}, index=daily_index)
-        monthly_index = pd.date_range("2025-09-30", periods=12, freq="M")
+        monthly_index = pd.date_range("2025-09-30", periods=12, freq=pd.offsets.MonthEnd())
         invalid_monthly_data = pd.DataFrame(
             {"Close": [100.0] * 11 + [float("inf")]},
             index=monthly_index,

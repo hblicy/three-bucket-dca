@@ -26,6 +26,13 @@ test("systemd services use the active ubuntu deployment paths", () => {
   assert.match(appService, new RegExp(`^ExecStart=${root}/\\.venv/bin/python`, "m"));
 });
 
+test("web retains the connection peer and scheduled updates log to the journal", () => {
+  assert.match(appService, /^ExecStart=.* --no-proxy-headers$/m);
+  assert.match(updateService, /^StandardOutput=journal$/m);
+  assert.match(updateService, /^StandardError=journal$/m);
+  assert.doesNotMatch(updateService, /logs\/update\.log/);
+});
+
 test("deployment documentation uses the active project and environment paths", () => {
   assert.match(readme, new RegExp(root, "g"));
   assert.match(readme, new RegExp(envFile, "g"));

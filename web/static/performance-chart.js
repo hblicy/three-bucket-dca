@@ -15,13 +15,7 @@ const PerformanceChart = (() => {
     return Math.max(margin, Math.min(preferred, chartWidth - tooltipWidth - margin));
   }
 
-  function returnPct(value, cost) {
-    const numericCost = Number(cost);
-    if (numericCost === 0) return null;
-    return (Number(value) - numericCost) / numericCost * 100;
-  }
-
-  return { nearestPointIndex, tooltipLeft, returnPct };
+  return { nearestPointIndex, tooltipLeft };
 })();
 
 if (typeof module !== "undefined" && module.exports) {

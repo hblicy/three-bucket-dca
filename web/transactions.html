@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>交易记录 - 三仓定投计划</title>
-  <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/style.css?v=20261201-1">
 </head>
 <body>
 <div class="layout">
@@ -30,9 +30,9 @@
       <select id="bucket"><option value="BTC_CYCLE">BTC 周期进攻仓</option><option value="CRCL_GROWTH">CRCL 加密金融成长仓</option><option value="US_INDEX_CORE">QQQM + VOO 美股长期底仓</option></select>
       <select id="asset" required></select>
       <select id="side"><option value="buy">buy</option><option value="sell">sell</option></select>
-      <input id="amount" type="number" step="0.01" placeholder="金额 USD">
-      <input id="price" type="number" step="0.0001" placeholder="价格">
-      <input id="shares" type="number" step="0.00000001" placeholder="份额">
+      <input id="amount" type="number" step="any" placeholder="金额 USD">
+      <input id="price" type="number" step="any" placeholder="价格">
+      <input id="shares" type="number" step="any" placeholder="份额">
       <textarea id="note" placeholder="备注"></textarea>
       <div class="actions"><button id="save-btn" type="submit">保存</button><button type="button" onclick="resetForm()">清空</button></div>
       <p id="form-status" class="muted"></p>
@@ -76,7 +76,7 @@
     </section>
   </main>
 </div>
-<script src="/static/common.js"></script>
+<script src="/static/common.js?v=20261201-1"></script>
 <script>
 let records = [];
 let total = 0;
@@ -133,7 +133,11 @@ function resetForm(){
   $("tx-form").reset();
   $("tx-id").value="";
   $("form-title").textContent="新增交易";
-  $("date").value = new Date().toISOString().slice(0,10);
+  const dateParts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit"
+  }).formatToParts(new Date());
+  const parts = Object.fromEntries(dateParts.map(part => [part.type, part.value]));
+  $("date").value = `${parts.year}-${parts.month}-${parts.day}`;
   syncAssetOptions();
 }
 
@@ -208,13 +212,13 @@ function edit(id){
   if(!r) return;
   $("tx-id").value=r.id;
   $("date").value=r.date;
-  $("bucket").value=r.bucket;
+  $("bucket").value=Object.keys(bucketAssets).find(bucket => bucketAssets[bucket].includes(r.asset.toUpperCase()));
   syncAssetOptions(r.asset);
-  $("asset").value=r.asset;
+  $("asset").value=r.asset.toUpperCase();
   $("side").value=r.side;
-  $("amount").value=r.amount_usd;
+  $("amount").value=Math.abs(r.amount_usd);
   $("price").value=r.price;
-  $("shares").value=r.shares;
+  $("shares").value=Math.abs(r.shares);
   $("note").value=r.note||"";
   $("form-title").textContent="编辑交易";
   scrollTo(0,0);

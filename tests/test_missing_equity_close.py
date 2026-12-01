@@ -57,13 +57,8 @@ class MissingEquityCloseTest(unittest.TestCase):
                 self.assertTrue(pd.isna(self.frame["Close"].iloc[-1]))
 
     def test_start_history_repairs_prices_used_by_performance(self):
-        class ObservedDate(date):
-            @classmethod
-            def today(cls):
-                return cls(2026, 10, 17)
-
-        with patch.object(performance, "date", ObservedDate), self.assertLogs("dca_tracker.prices", level="WARNING"):
-            maps, errors = performance._price_maps(["CRCL"], date(2026, 10, 16))
+        with self.assertLogs("dca_tracker.prices", level="WARNING"):
+            maps, errors = performance._price_maps({"CRCL": date(2026, 10, 16)}, date(2026, 10, 17))
         self.assertEqual(errors, [])
         self.assertEqual(maps["CRCL"], {"2026-10-16": 82.22, "2026-10-17": 82.22})
 

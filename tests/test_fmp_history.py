@@ -60,6 +60,33 @@ class FmpHistoryTests(unittest.TestCase):
         first.iloc[-1, first.columns.get_loc('Close')] = 999
         self.assertEqual(second['Close'].iloc[-1], 102)
 
+    def test_history_refetches_on_utc_date_rollover_before_cache_ttl(self):
+        first_rows = self.daily()
+        self.clock.return_value = datetime(2026, 11, 2, 23, 59, tzinfo=timezone.utc)
+        next_rows = [first_rows[0] | {"date": "2026-11-02", "close": 104}, *first_rows]
+        with patch.object(prices.requests, "get", side_effect=[response(first_rows), response(next_rows)]) as get:
+            self.assertEqual(prices.history("QQQM")["Close"].iloc[-1], 102)
+            self.clock.return_value += timedelta(minutes=2)
+            self.assertEqual(prices.history("QQQM")["Close"].iloc[-1], 104)
+            self.assertEqual(get.call_count, 2)
+
+    def test_manual_refresh_bypasses_both_process_caches_without_duplicate_fetches(self):
+        with (
+            patch.dict(prices._BINANCE_EQUITY_CACHE, {"checked_at": None}),
+            patch.object(prices, "_collect_equity_quotes", side_effect=[
+                ({"QQQM": {"price": 100}}, {}), ({"QQQM": {"price": 105}}, {})
+            ]) as quote_fetch,
+            patch.object(prices.requests, "get", return_value=response(self.daily())) as history_fetch,
+        ):
+            self.assertEqual(prices.equity_quote("QQQM")["price"], 100)
+            prices.history("QQQM")
+            with prices.refresh_market_data(True):
+                self.assertEqual(prices.equity_quote("QQQM")["price"], 105)
+                prices.history("QQQM")
+                prices.history("QQQM")
+                prices.equity_quote("QQQM")
+            self.assertEqual(quote_fetch.call_count, 2)
+            self.assertEqual(history_fetch.call_count, 2)
     def test_each_original_equity_symbol_is_preserved(self):
         for symbol in ('CRCL', 'QQQM', 'VOO'):
             with self.subTest(symbol=symbol), patch.object(prices.requests, 'get', return_value=response(self.daily(symbol))) as get:

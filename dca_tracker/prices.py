@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from contextlib import contextmanager
+from contextvars import ContextVar
+from datetime import date, datetime, timedelta, timezone
 from numbers import Real
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -14,13 +17,15 @@ import pandas as pd
 import requests
 
 from .config import ROOT, FMP_API_KEY
-from .us_market_calendar import last_completed_us_month_end, last_us_trading_day
+from .us_market_calendar import last_completed_us_month_end, last_us_trading_day, us_market_close
 
 
 _HISTORY_LOCK = threading.Lock()
 _HISTORY_FETCH_LOCKS: dict[str, threading.Lock] = {}
 _HISTORY_CACHE: dict[str, tuple[float, pd.DataFrame]] = {}
 _HISTORY_TTL_SECONDS = 15 * 60
+_UNCONFIRMED_CLOSE_TTL_SECONDS = 60
+_REFRESH_STARTED: ContextVar[float | None] = ContextVar("market_refresh_started", default=None)
 _BINANCE_EQUITY_LOCK = threading.Lock()
 _BINANCE_EQUITY_SYMBOLS = frozenset({"CRCL", "QQQM", "VOO"})
 _BINANCE_EQUITY_CACHE = {"quotes": {}, "errors": {}, "checked_at": None}
@@ -58,9 +63,13 @@ def fmp_request(path: str, params: dict) -> list:
     return payload
 
 
+def fmp_history_start(today: date | None = None) -> date:
+    return (pd.Timestamp(today or _utc_now().date()) - pd.DateOffset(years=5)).date()
+
+
 def _fetch_fmp_history(symbol: str) -> pd.DataFrame:
     today = _utc_now().date()
-    earliest = (pd.Timestamp(today) - pd.DateOffset(years=5)).date()
+    earliest = fmp_history_start(today)
     rows = fmp_request("historical-price-eod/full", {"symbol": symbol, "from": str(earliest), "to": str(today)})
     normalized = []
     for row in rows:
@@ -128,13 +137,49 @@ def _fetch_binance_history() -> pd.DataFrame:
     return frame.set_index("Date")
 
 
-def _cached_history(symbol: str) -> pd.DataFrame:
+@contextmanager
+def refresh_market_data(refresh: bool):
+    if not refresh:
+        yield
+        return
+    token = _REFRESH_STARTED.set(time.perf_counter())
+    try:
+        yield
+    finally:
+        _REFRESH_STARTED.reset(token)
+
+
+def _fresh_cache_time(checked_at: float, ttl_seconds: int) -> bool:
+    refresh_started = _REFRESH_STARTED.get()
+    return (
+        (refresh_started is None or checked_at >= refresh_started)
+        and 0 <= time.perf_counter() - checked_at < ttl_seconds
+    )
+
+
+def _cached_history(symbol: str, confirmed_close_date: date | None = None) -> pd.DataFrame:
+    max_age = BTC_PRICE_MAX_AGE if symbol == "BTCUSDT" else US_EQUITY_PRICE_MAX_AGE
     with _HISTORY_LOCK:
         lock = _HISTORY_FETCH_LOCKS.setdefault(symbol, threading.Lock())
     with lock:
         cached = _HISTORY_CACHE.get(symbol)
-        if cached is not None and 0 <= time.monotonic() - cached[0] < _HISTORY_TTL_SECONDS:
-            return cached[1].copy()
+        if cached is not None and _fresh_cache_time(cached[0], _HISTORY_TTL_SECONDS):
+            checked_at, frame = cached
+            try:
+                _validate_latest_price_date(frame.index[-1], symbol, max_age)
+            except RuntimeError:
+                pass  # The UTC trading date can advance within the cache TTL.
+            else:
+                if confirmed_close_date is None:
+                    return frame.copy()
+                close_time = us_market_close(confirmed_close_date)
+                close = frame["Close"].get(pd.Timestamp(confirmed_close_date))
+                if frame.attrs["fmp_fetched_at"] >= close_time and (
+                    (pd.notna(close) and frame.attrs.get("fmp_quote_close_date") != confirmed_close_date)
+                    or _fresh_cache_time(checked_at, _UNCONFIRMED_CLOSE_TTL_SECONDS)
+                ):
+                    return frame.copy()
+        fetched_at = _utc_now()
         data = _fetch_binance_history() if symbol == "BTCUSDT" else _fetch_fmp_history(symbol)
         if data.empty or "Close" not in data:
             raise RuntimeError(f"No price history for {symbol}")
@@ -143,14 +188,19 @@ def _cached_history(symbol: str) -> pd.DataFrame:
         if _positive_float(data["Close"].iloc[-1]) is None:
             raise RuntimeError(f"Invalid latest price for {symbol}")
         _validated_close(data, symbol)
-        _validate_latest_price_date(data.index[-1], symbol, BTC_PRICE_MAX_AGE if symbol == "BTCUSDT" else US_EQUITY_PRICE_MAX_AGE)
-        _HISTORY_CACHE[symbol] = (time.monotonic(), data.copy())
+        _validate_latest_price_date(data.index[-1], symbol, max_age)
+        if symbol != "BTCUSDT":
+            data.attrs["fmp_fetched_at"] = fetched_at
+        _HISTORY_CACHE[symbol] = (time.perf_counter(), data.copy())
         return data
 
 
-def history(symbol: str, period: str = "1y", start: str | None = None) -> pd.DataFrame:
+def history(
+    symbol: str, period: str = "1y", start: str | None = None, *,
+    confirmed_close_date: date | None = None,
+) -> pd.DataFrame:
     source_symbol = "BTCUSDT" if symbol.upper() in {"BTC", "BTC-USD", "BTCUSDT"} else symbol.upper()
-    data = _cached_history(source_symbol)
+    data = _cached_history(source_symbol, confirmed_close_date) if confirmed_close_date else _cached_history(source_symbol)
     if data.empty or "Close" not in data:
         raise RuntimeError(f"No price history for {symbol}")
     if _positive_float(data["Close"].iloc[-1]) is None:
@@ -160,7 +210,7 @@ def history(symbol: str, period: str = "1y", start: str | None = None) -> pd.Dat
     _validated_close(data, symbol)
     if start:
         lower = pd.Timestamp(start)
-        if source_symbol != "BTCUSDT" and lower < pd.Timestamp(_utc_now().date()) - pd.DateOffset(years=5):
+        if source_symbol != "BTCUSDT" and lower < pd.Timestamp(fmp_history_start()):
             raise RuntimeError(f"FMP {symbol}: 请求超出当前套餐5年历史范围")
     else:
         if period not in {"1y", "5y"}:
@@ -288,9 +338,9 @@ def equity_quote(symbol: str) -> dict:
     try:
         with _BINANCE_EQUITY_LOCK:
             checked_at = _BINANCE_EQUITY_CACHE["checked_at"]
-            if checked_at is None or not 0 <= time.monotonic() - checked_at < 30:
+            if checked_at is None or not _fresh_cache_time(checked_at, 30):
                 quotes, errors = _collect_equity_quotes()
-                _BINANCE_EQUITY_CACHE.update(quotes=quotes, errors=errors, checked_at=time.monotonic())
+                _BINANCE_EQUITY_CACHE.update(quotes=quotes, errors=errors, checked_at=time.perf_counter())
             if symbol in _BINANCE_EQUITY_CACHE["errors"]:
                 raise _BINANCE_EQUITY_CACHE["errors"][symbol]
             if symbol not in _BINANCE_EQUITY_CACHE["quotes"]:
@@ -320,7 +370,7 @@ def latest_price(symbol: str, *, quote: dict | None = None) -> dict:
         "return_1y_pct": (current / first - 1.0) * 100 if first else 0.0,
         "ma200": ma200,
         "below_ma200_pct": (current / ma200 - 1.0) * 100 if ma200 else 0.0,
-        "updated_at": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+        "updated_at": _utc_now().isoformat(timespec="seconds").replace("+00:00", "Z"),
     }
 
 
@@ -392,6 +442,20 @@ def _read_last_valid_trailing_pe() -> dict | None:
     }
 
 
+def _write_json_cache(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
+    )
+    temp_file = Path(handle.name)
+    try:
+        with handle:
+            json.dump(payload, handle, ensure_ascii=False)
+        temp_file.replace(path)
+    finally:
+        temp_file.unlink(missing_ok=True)
+
+
 def _write_last_valid_trailing_pe(item: dict) -> None:
     payload = {
         "symbol": item["symbol"],
@@ -402,7 +466,7 @@ def _write_last_valid_trailing_pe(item: dict) -> None:
         "as_of": item.get("as_of"),
         "source_url": item.get("source_url"),
     }
-    NASDAQ_PE_CACHE_FILE.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    _write_json_cache(NASDAQ_PE_CACHE_FILE, payload)
 
 
 def _validate_invesco_pe_date(value) -> str:
@@ -451,7 +515,7 @@ def nasdaq_pe() -> dict:
 def monthly_trend(symbol: str, months: int = 10) -> dict:
     now = _utc_now()
     month_end = last_completed_us_month_end(now)
-    data = history(symbol, period="5y")
+    data = history(symbol, period="5y", confirmed_close_date=month_end)
     close = _validated_close(data, symbol)
     if "fmp_quote_close_date" in data.attrs:
         close = close.drop(pd.Timestamp(data.attrs["fmp_quote_close_date"]), errors="ignore")
@@ -462,6 +526,11 @@ def monthly_trend(symbol: str, months: int = 10) -> dict:
     monthly_close = close.reindex(expected)
     missing = monthly_close[monthly_close.isna()]
     if not missing.empty:
+        if (
+            len(missing) == 1 and missing.index[-1].date() == month_end
+            and now - us_market_close(month_end) < timedelta(hours=1)
+        ):
+            raise RuntimeError(f"{symbol} 正等待 FMP 发布月末收盘价：{month_end}")
         raise RuntimeError(f"{symbol} 缺少已确认的月末收盘价：{missing.index[-1]:%Y-%m-%d}")
     latest_month_close = float(monthly_close.iloc[-1])
     ma = float(monthly_close.mean())
@@ -569,13 +638,7 @@ def _write_btc_halving_cache(
         "block_hash": block_hash if halving_time is not None else None,
         "checked_at": _utc_now().isoformat().replace("+00:00", "Z"),
     }
-    BTC_HALVING_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    temp_file = BTC_HALVING_CACHE_FILE.with_name(f"{BTC_HALVING_CACHE_FILE.name}.{os.getpid()}.tmp")
-    try:
-        temp_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        temp_file.replace(BTC_HALVING_CACHE_FILE)
-    finally:
-        temp_file.unlink(missing_ok=True)
+    _write_json_cache(BTC_HALVING_CACHE_FILE, payload)
 
 
 def _confirmed_2028_halving_time() -> pd.Timestamp | None:

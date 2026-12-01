@@ -82,13 +82,16 @@ def previous_month(day: date) -> tuple[int, int]:
     return day.year, day.month - 1
 
 
-def last_completed_us_month_end(now: datetime) -> date:
-    eastern = now.astimezone(ZoneInfo("America/New_York"))
-    today = eastern.date()
-    month_end = last_us_trading_day(today.year, today.month)
+def us_market_close(day: date) -> datetime:
     # The Friday after Thanksgiving can be the last trading day of November.
-    thanksgiving_friday = _nth_weekday(month_end.year, 11, 3, 4) + timedelta(days=1)
-    close_hour = 13 if month_end == thanksgiving_friday else 16
-    if today > month_end or (today == month_end and eastern.hour >= close_hour):
+    thanksgiving_friday = _nth_weekday(day.year, 11, 3, 4) + timedelta(days=1)
+    close_hour = 13 if day == thanksgiving_friday else 16
+    return datetime(day.year, day.month, day.day, close_hour, tzinfo=ZoneInfo("America/New_York"))
+
+
+def last_completed_us_month_end(now: datetime) -> date:
+    today = now.astimezone(ZoneInfo("America/New_York")).date()
+    month_end = last_us_trading_day(today.year, today.month)
+    if now >= us_market_close(month_end):
         return month_end
     return last_us_trading_day(*previous_month(today))

@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import LEGACY_PATHS
+from .cache import invalidate_trade_caches
 from .db import connect, init_db, write_lock
 
 
@@ -52,8 +53,10 @@ def migrate_btc() -> dict[str, int | str]:
             count += cur.rowcount
         dst.execute(
             "INSERT OR REPLACE INTO migration_state(source, migrated_at, row_count) VALUES (?, ?, ?)",
-            ("BTC_DDCA_old999", datetime.utcnow().isoformat(timespec="seconds") + "Z", len(rows)),
+            ("BTC_DDCA_old999", datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"), len(rows)),
         )
+        if count:
+            invalidate_trade_caches(dst)
     return {"scanned": len(rows), "imported": count, "status": "ok"}
 
 
@@ -68,7 +71,8 @@ def migrate_crcl() -> dict[str, int | str]:
     with write_lock(), connect() as dst:
         count = 0
         for row in rows:
-            side = row["type"] or ("sell" if float(row["shares"]) < 0 else "buy")
+            shares = float(row["shares"])
+            side = (row["type"] or "").strip().lower() or ("sell" if shares < 0 else "buy")
             cur = dst.execute(
                 """
                 INSERT OR IGNORE INTO transactions
@@ -82,7 +86,7 @@ def migrate_crcl() -> dict[str, int | str]:
                     side,
                     float(row["amount_usd"]),
                     float(row["price"]),
-                    float(row["shares"]),
+                    -abs(shares) if side == "sell" else shares,
                     row["notes"] or "",
                     str(row["id"]),
                 ),
@@ -90,8 +94,10 @@ def migrate_crcl() -> dict[str, int | str]:
             count += cur.rowcount
         dst.execute(
             "INSERT OR REPLACE INTO migration_state(source, migrated_at, row_count) VALUES (?, ?, ?)",
-            ("CRCL_DCA", datetime.utcnow().isoformat(timespec="seconds") + "Z", len(rows)),
+            ("CRCL_DCA", datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"), len(rows)),
         )
+        if count:
+            invalidate_trade_caches(dst)
     return {"scanned": len(rows), "imported": count, "status": "ok"}
 
 
@@ -126,8 +132,10 @@ def migrate_us_index() -> dict[str, int | str]:
             count += cur.rowcount
         dst.execute(
             "INSERT OR REPLACE INTO migration_state(source, migrated_at, row_count) VALUES (?, ?, ?)",
-            ("US_INDEX_DCA", datetime.utcnow().isoformat(timespec="seconds") + "Z", len(rows)),
+            ("US_INDEX_DCA", datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"), len(rows)),
         )
+        if count:
+            invalidate_trade_caches(dst)
     return {"scanned": len(rows), "imported": count, "status": "ok"}
 
 

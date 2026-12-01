@@ -23,10 +23,15 @@ test("performance page assets use the same cache version", () => {
   assert.ok(styleVersion, "style.css should have a cache version");
   assert.equal(commonVersion, styleVersion);
   assert.equal(chartVersion, styleVersion);
+  for (const file of ["rules.html", "settings.html", "transactions.html"]) {
+    const page = fs.readFileSync(path.join(__dirname, "../web", file), "utf8");
+    assert.ok(page.includes(`/static/style.css?v=${styleVersion}`));
+    assert.ok(page.includes(`/static/common.js?v=${commonVersion}`));
+  }
 });
 
 test("chart tooltip labels cumulative return as return", () => {
   assert.match(indexHtml, /<span>收益率 <b/);
   assert.doesNotMatch(indexHtml, /当日收益率/);
-  assert.match(indexHtml, /PerformanceChart\.returnPct\(point\.value, point\.cost\)/);
+  assert.match(indexHtml, /const pointReturnPct = point\.pnl_pct/);
 });

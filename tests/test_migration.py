@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 import unittest
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -11,6 +12,19 @@ from scripts import migrate_legacy
 
 
 class MigrationSafetyTest(unittest.TestCase):
+    def test_crcl_sell_with_positive_source_shares_is_imported_as_negative(self):
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            legacy_db = root / "legacy_crcl.db"
+            with closing(sqlite3.connect(legacy_db)) as conn, conn:
+                conn.execute("CREATE TABLE investments (id, type, date, amount_usd, price, shares, notes)")
+                conn.execute("INSERT INTO investments VALUES (1, 'sell', '2026-01-01', 100, 40, 2.45, '')")
+            with patch.object(db, "DB_PATH", root / "dca.db"), patch.dict(migration.LEGACY_PATHS, {"crcl": legacy_db}):
+                db.init_db()
+                migration.migrate_crcl()
+                with db.connect() as conn:
+                    self.assertEqual(tuple(conn.execute("SELECT side, shares FROM transactions").fetchone()), ("sell", -2.45))
+
     def test_repeated_legacy_migration_preserves_existing_edited_row(self):
         with TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
             root = Path(tmpdir)

@@ -3,7 +3,8 @@ from __future__ import annotations
 import json
 import urllib.error
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from sqlite3 import Connection
 from zoneinfo import ZoneInfo
 
 from .config import BEIJING_TZ, WEWORK_BOT_WEBHOOK
@@ -12,15 +13,20 @@ from .rules import Decision, btc_decision, crcl_decision, us_index_decisions
 from .us_market_calendar import last_us_trading_day, next_us_trading_day, previous_month
 
 
+CLAIM_TTL = timedelta(minutes=2)
+
+
 def _today() -> datetime:
     return datetime.now(ZoneInfo(BEIJING_TZ))
 
 
 def is_us_index_signal_due(now: datetime | None = None) -> bool:
     now = now or _today()
+    if now.hour != 16:
+        return False
     year, month = previous_month(now.date())
     signal_day = next_us_trading_day(last_us_trading_day(year, month))
-    return now.date() == signal_day and now.hour == 16
+    return now.date() == signal_day
 
 
 def is_due(decision: Decision, now: datetime | None = None) -> bool:
@@ -36,27 +42,61 @@ def is_due(decision: Decision, now: datetime | None = None) -> bool:
     return False
 
 
-def claim_reminder(decision: Decision, reminder_date: str) -> bool:
+def _utc_stamp(now: datetime) -> str:
+    return now.astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+
+def _reminder_available(conn: Connection, bucket: str, now: datetime) -> bool:
+    row = conn.execute(
+        """
+        SELECT 1 FROM reminder_history
+        WHERE bucket = ? AND reminder_date = ?
+        AND (channel = 'wework' OR (channel = 'wework_pending' AND sent_at > ?))
+        LIMIT 1
+        """,
+        (bucket, now.date().isoformat(), _utc_stamp(now - CLAIM_TTL)),
+    ).fetchone()
+    return row is None
+
+
+def claim_reminder(decision: Decision, reminder_date: str, now: datetime) -> str | None:
+    claim = _utc_stamp(now)
     with write_lock(), connect() as conn:
+        if not _reminder_available(conn, decision.bucket, now):
+            return None
+        conn.execute(
+            "DELETE FROM reminder_history WHERE channel = 'wework_pending' AND reminder_date < ?",
+            (reminder_date,),
+        )
         cur = conn.execute(
             """
-            INSERT OR IGNORE INTO reminder_history(bucket, asset, reminder_date, channel, sent_at)
-            VALUES (?, ?, ?, 'wework', ?)
+            INSERT INTO reminder_history(bucket, asset, reminder_date, channel, sent_at)
+            VALUES (?, ?, ?, 'wework_pending', ?)
+            ON CONFLICT(bucket, asset, reminder_date, channel) DO UPDATE SET sent_at = excluded.sent_at
+            WHERE reminder_history.sent_at <= ?
             """,
-            (decision.bucket, decision.asset, reminder_date, datetime.utcnow().isoformat(timespec="seconds") + "Z"),
+            (decision.bucket, decision.asset, reminder_date, claim, _utc_stamp(now - CLAIM_TTL)),
         )
-        return cur.rowcount == 1
+        return claim if cur.rowcount == 1 else None
 
 
-def release_reminder_claim(decision: Decision, reminder_date: str) -> None:
+def finish_reminder(decision: Decision, reminder_date: str, claim: str, sent: bool) -> None:
     with write_lock(), connect() as conn:
-        conn.execute(
+        removed = conn.execute(
             """
             DELETE FROM reminder_history
-            WHERE bucket=? AND asset=? AND reminder_date=? AND channel='wework'
+            WHERE bucket=? AND asset=? AND reminder_date=? AND channel='wework_pending' AND sent_at=?
             """,
-            (decision.bucket, decision.asset, reminder_date),
+            (decision.bucket, decision.asset, reminder_date, claim),
         )
+        if removed.rowcount and sent:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO reminder_history(bucket, asset, reminder_date, channel, sent_at)
+                VALUES (?, ?, ?, 'wework', ?)
+                """,
+                (decision.bucket, decision.asset, reminder_date, datetime.now(timezone.utc).isoformat()),
+            )
 
 
 def send_wework_text(content: str) -> bool:
@@ -114,24 +154,35 @@ def send_due_reminders() -> dict:
     skipped = []
     failed = []
     due_decisions = []
-    if now.weekday() == 0:
-        due_decisions.append(btc_decision())
-    if now.weekday() == 1:
-        due_decisions.append(crcl_decision())
-    if is_us_index_signal_due(now):
-        due_decisions.extend(us_index_decisions())
+    if now.hour == 16:
+        with connect() as conn:
+            btc_due = now.weekday() == 0 and _reminder_available(conn, "BTC_CYCLE", now)
+            crcl_due = now.weekday() == 1 and _reminder_available(conn, "CRCL_GROWTH", now)
+            index_due = is_us_index_signal_due(now) and _reminder_available(conn, "US_INDEX_CORE", now)
+        if btc_due:
+            due_decisions.append(btc_decision())
+        if crcl_due:
+            due_decisions.append(crcl_decision())
+        if index_due:
+            due_decisions.extend(us_index_decisions())
 
     for decision in due_decisions:
-        if not is_due(decision, now):
+        dispatch_time = _today()
+        if dispatch_time.date() != now.date() or not is_due(decision, dispatch_time):
             skipped.append(decision.asset)
             continue
-        if not claim_reminder(decision, reminder_date):
+        content = message(decision)
+        claim = claim_reminder(decision, reminder_date, dispatch_time)
+        if claim is None:
             skipped.append(decision.asset)
             continue
-        ok = send_wework_text(message(decision))
+        ok = False
+        try:
+            ok = send_wework_text(content)
+        finally:
+            finish_reminder(decision, reminder_date, claim, ok)
         if ok:
             sent.append(decision.asset)
         else:
-            release_reminder_claim(decision, reminder_date)
             failed.append(decision.asset)
     return {"date": reminder_date, "sent": sent, "skipped": skipped, "failed": failed}
