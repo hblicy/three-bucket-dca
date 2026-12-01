@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from math import isclose
 
 from . import prices
 from .db import connect, rows_to_dicts
@@ -13,7 +14,30 @@ BUCKET_NAMES = {
 }
 
 VALID_BUCKETS = set(BUCKET_NAMES)
-VALID_ASSETS = {"BTC", "CRCL", "QQQM", "VOO"}
+ASSET_BUCKETS = {
+    "BTC": "BTC_CYCLE",
+    "CRCL": "CRCL_GROWTH",
+    "QQQM": "US_INDEX_CORE",
+    "VOO": "US_INDEX_CORE",
+}
+VALID_ASSETS = set(ASSET_BUCKETS)
+
+
+def trade_amounts(tx: dict) -> tuple[float, float]:
+    amount = float(tx["amount_usd"])
+    shares = float(tx["shares"])
+    return (-abs(amount), -abs(shares)) if tx["side"] == "sell" else (amount, shares)
+
+
+def shares_after_trade(current: float, change: float) -> float:
+    remaining = current + change
+    if abs(remaining) < 1e-12 and isclose(current, -change, rel_tol=1e-12):
+        return 0.0
+    return remaining
+
+
+def return_pct(pnl: float | None, buys_usd: float) -> float | None:
+    return pnl / buys_usd * 100 if pnl is not None and buys_usd > 0 else None
 
 
 def list_transactions() -> list[dict]:
@@ -36,29 +60,39 @@ def current_prices() -> dict[str, float | None]:
 def portfolio_summary(price_map: dict[str, float | None] | None = None) -> dict:
     price_map = price_map or current_prices()
     txs = [tx for tx in list_transactions() if tx["asset"].upper() in VALID_ASSETS]
-    by_asset = defaultdict(lambda: {"shares": 0.0, "cost": 0.0, "buys": 0, "sells": 0})
-    by_bucket = defaultdict(lambda: {"cost": 0.0, "value": 0.0, "missing_prices": []})
+    by_asset = defaultdict(lambda: {
+        "shares": 0.0, "cost": 0.0, "open_cost": 0.0, "buys_usd": 0.0, "buys": 0, "sells": 0,
+    })
+    by_bucket = defaultdict(lambda: {"cost": 0.0, "buys_usd": 0.0, "value": 0.0, "missing_prices": []})
 
-    for tx in txs:
+    for tx in reversed(txs):
         asset = tx["asset"].upper()
-        shares = float(tx["shares"])
-        amount = float(tx["amount_usd"])
-        if tx["side"] == "sell":
-            amount = -abs(amount)
+        amount, shares = trade_amounts(tx)
         item = by_asset[asset]
-        item["shares"] += shares
+        previous_shares = item["shares"]
+        remaining_shares = shares_after_trade(previous_shares, shares)
+        if tx["side"] == "sell":
+            if previous_shares > 0:
+                item["open_cost"] *= max(remaining_shares, 0.0) / previous_shares
+            item["sells"] += 1
+        else:
+            if shares > 0:
+                item["open_cost"] += amount * min(shares, max(remaining_shares, 0.0)) / shares
+            item["buys_usd"] += amount
+            item["buys"] += 1
+        item["shares"] = remaining_shares
         item["cost"] += amount
-        item["buys" if tx["side"] == "buy" else "sells"] += 1
 
     assets = []
     for asset, item in sorted(by_asset.items()):
         price = price_map.get(asset)
-        value = item["shares"] * price if price is not None else None
+        value = 0.0 if not item["shares"] else item["shares"] * price if price is not None else None
         pnl = value - item["cost"] if value is not None else None
-        pnl_pct = pnl / item["cost"] * 100 if pnl is not None and item["cost"] else None
-        avg_cost = item["cost"] / item["shares"] if item["shares"] else None
-        bucket = _bucket_for_asset(asset)
+        pnl_pct = return_pct(pnl, item["buys_usd"])
+        avg_cost = item["open_cost"] / item["shares"] if item["shares"] > 0 else None
+        bucket = ASSET_BUCKETS[asset]
         by_bucket[bucket]["cost"] += item["cost"]
+        by_bucket[bucket]["buys_usd"] += item["buys_usd"]
         if value is None:
             by_bucket[bucket]["missing_prices"].append(asset)
         else:
@@ -74,7 +108,7 @@ def portfolio_summary(price_map: dict[str, float | None] | None = None) -> dict:
             "value": value,
             "pnl": pnl,
             "pnl_pct": pnl_pct,
-            "price_data_ok": price is not None,
+            "price_data_ok": value is not None,
             "buys": item["buys"],
             "sells": item["sells"],
         })
@@ -88,7 +122,7 @@ def portfolio_summary(price_map: dict[str, float | None] | None = None) -> dict:
             "cost": item["cost"],
             "value": None if item["missing_prices"] else item["value"],
             "pnl": pnl,
-            "pnl_pct": pnl / item["cost"] * 100 if pnl is not None and item["cost"] else None,
+            "pnl_pct": return_pct(pnl, item["buys_usd"]),
             "price_data_ok": not item["missing_prices"],
             "missing_prices": item["missing_prices"],
         })
@@ -103,18 +137,8 @@ def portfolio_summary(price_map: dict[str, float | None] | None = None) -> dict:
         "total_cost": total_cost,
         "total_value": total_value,
         "total_pnl": total_pnl,
-        "total_pnl_pct": total_pnl / total_cost * 100 if total_pnl is not None and total_cost else None,
+        "total_pnl_pct": return_pct(total_pnl, sum(item["buys_usd"] for item in by_asset.values())),
         "price_data_ok": not missing_price_assets,
         "missing_price_assets": missing_price_assets,
         "transaction_count": len(txs),
     }
-
-
-def _bucket_for_asset(asset: str) -> str:
-    if asset == "BTC":
-        return "BTC_CYCLE"
-    if asset == "CRCL":
-        return "CRCL_GROWTH"
-    if asset in {"QQQM", "VOO"}:
-        return "US_INDEX_CORE"
-    return "OTHER"

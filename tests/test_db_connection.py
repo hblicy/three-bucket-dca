@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sqlite3
 import unittest
 from contextlib import closing
@@ -18,6 +19,32 @@ class DatabaseConnectionTest(unittest.TestCase):
         db_path = patch.object(db, "DB_PATH", self.db_path)
         db_path.start()
         self.addCleanup(db_path.stop)
+
+    def test_backup_includes_committed_wal_data_while_reader_holds_snapshot(self):
+        db.init_db()
+        with db.connect() as conn:
+            conn.execute("CREATE TABLE entries (value INTEGER)")
+        with closing(sqlite3.connect(self.db_path)) as reader:
+            reader.execute("BEGIN")
+            self.assertEqual(reader.execute("SELECT * FROM entries").fetchall(), [])
+            with db.connect() as writer:
+                writer.execute("INSERT INTO entries VALUES (42)")
+            with patch.object(db, "BACKUP_DIR", self.db_path.parent / "backups"):
+                backup_path = db.backup_db()
+            with closing(sqlite3.connect(backup_path)) as backup:
+                self.assertEqual(backup.execute("SELECT * FROM entries").fetchall(), [(42,)])
+            self.assertEqual(reader.execute("SELECT * FROM entries").fetchall(), [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows file locking behavior")
+    def test_windows_write_lock_seeks_same_byte_for_lock_and_unlock(self):
+        import msvcrt
+
+        self.db_path.with_suffix(".lock").write_text("existing lock file", encoding="utf-8")
+        offsets = []
+        with patch.object(msvcrt, "locking", side_effect=lambda fd, *_: offsets.append(os.lseek(fd, 0, os.SEEK_CUR))):
+            with db.write_lock():
+                pass
+        self.assertEqual(offsets, [0, 0])
 
     def assert_connection_closed(self, conn):
         with self.assertRaisesRegex(sqlite3.ProgrammingError, "closed database"):
@@ -64,7 +91,6 @@ class DatabaseConnectionTest(unittest.TestCase):
 
         with patch.object(db.sqlite3, "connect", return_value=conn):
             with self.assertRaisesRegex(sqlite3.DatabaseError, "file is not a database"):
-                with db.connect():
-                    self.fail("初始化失败后不应进入事务")
+                db.init_db()
 
         self.assert_connection_closed(conn)

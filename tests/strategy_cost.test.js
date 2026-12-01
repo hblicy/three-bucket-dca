@@ -12,6 +12,7 @@ const loaders = pageScript.slice(0, pageScript.indexOf("function drawPerformance
 async function render(reference, quote) {
   const elements = new Map();
   const context = vm.createContext({
+    AbortController,
     document: {
       getElementById: (id) => {
         if (!elements.has(id)) elements.set(id, {});

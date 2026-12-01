@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import shutil
 import sqlite3
 import secrets
 import threading
@@ -22,7 +21,6 @@ def connect() -> Iterator[sqlite3.Connection]:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(DB_PATH, timeout=30)) as conn:
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=30000")
         conn.execute("PRAGMA foreign_keys=ON")
         with conn:
@@ -46,6 +44,7 @@ def write_lock():
             if os.name == "nt":
                 import msvcrt
 
+                fh.seek(0)
                 msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
                 _LOCK_STATE.depth = 1
                 try:
@@ -68,6 +67,7 @@ def write_lock():
 
 def init_db() -> None:
     with connect() as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS transactions (
@@ -118,10 +118,14 @@ def backup_db() -> Path | None:
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(ZoneInfo(BEIJING_TZ)).strftime("%Y%m%d_%H%M%S")
     target = BACKUP_DIR / f"dca_tracker_{stamp}_{secrets.token_hex(4)}.db"
+    pending = target.with_suffix(".tmp")
     with write_lock():
-        with connect() as conn:
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        shutil.copy2(DB_PATH, target)
+        try:
+            with connect() as conn, closing(sqlite3.connect(pending)) as destination:
+                conn.backup(destination)
+            pending.replace(target)
+        finally:
+            pending.unlink(missing_ok=True)
         backups = sorted(BACKUP_DIR.glob("dca_tracker_*.db"), key=lambda p: p.stat().st_mtime, reverse=True)
         for old in backups[BACKUP_KEEP:]:
             old.unlink(missing_ok=True)

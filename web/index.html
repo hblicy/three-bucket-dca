@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>三仓定投计划</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261117-2">
+  <link rel="stylesheet" href="/static/style.css?v=20261201-1">
 </head>
 <body>
 <div class="layout">
@@ -28,7 +28,7 @@
             <span class="fear-greed-reading"><strong>—</strong><small>暂无数据</small></span>
           </div>
         </div>
-        <button onclick="load(true)">刷新</button>
+        <button onclick="load(true).catch(err => alert(err.message))">刷新</button>
       </div>
     </header>
     <section class="panel warning" id="errors" hidden></section>
@@ -36,17 +36,17 @@
     <section class="grid" id="decisions"></section>
     <section class="panel">
       <h2>仓位统计</h2>
-      <div class="table-wrap"><table><thead><tr><th>仓位</th><th>投入</th><th>市值</th><th>盈亏</th><th>收益率</th></tr></thead><tbody id="buckets"></tbody></table></div>
+      <div class="table-wrap"><table><thead><tr><th>仓位</th><th>净投入</th><th>市值</th><th>盈亏</th><th>收益率</th></tr></thead><tbody id="buckets"></tbody></table></div>
     </section>
     <section class="panel">
       <h2>资产明细</h2>
-      <div class="table-wrap"><table><thead><tr><th>资产</th><th>份额</th><th>成本</th><th>均价</th><th>现价</th><th>市值</th><th>盈亏</th></tr></thead><tbody id="assets"></tbody></table></div>
+      <div class="table-wrap"><table><thead><tr><th>资产</th><th>份额</th><th>净投入</th><th>持仓均价</th><th>现价</th><th>市值</th><th>盈亏</th></tr></thead><tbody id="assets"></tbody></table></div>
     </section>
     <section class="panel performance">
       <div class="section-head">
         <div>
           <h2>收益曲线</h2>
-          <p>绿色为组合市值，红色虚线为累计投入。</p>
+          <p>绿色为组合市值，红色虚线为净投入。收益率按累计买入额计算。</p>
         </div>
         <div class="tabs" id="performance-tabs">
           <button class="active" data-scope="all">总组合</button>
@@ -64,16 +64,18 @@
       </div>
       <div class="chart-legend">
         <span><i class="legend-line green-line"></i>组合市值</span>
-        <span><i class="legend-line red-dash"></i>累计投入</span>
+        <span><i class="legend-line red-dash"></i>净投入</span>
       </div>
     </section>
   </main>
 </div>
-<script src="/static/common.js?v=20261117-2"></script>
-<script src="/static/performance-chart.js?v=20261117-2"></script>
+<script src="/static/common.js?v=20261201-1"></script>
+<script src="/static/performance-chart.js?v=20261201-1"></script>
 <script>
 const colorClass = (n) => n === null || n === undefined ? "yellow" : Number(n) >= 0 ? "green" : "red";
 let activePerformanceScope = "all";
+let dashboardRequest;
+let performanceRequest;
 
 function renderStrategyBtcCost(reference) {
   if (!reference || reference.avg_cost_usd === null || reference.avg_cost_usd === undefined) {
@@ -120,15 +122,27 @@ function renderFearGreed(reading) {
 }
 
 async function load(refresh = false) {
-  const data = await api(`/api/dashboard${refresh ? "?refresh=true" : ""}`);
+  dashboardRequest?.abort();
+  performanceRequest?.abort();
+  const currentPerformance = performanceRequest;
+  const controller = new AbortController();
+  dashboardRequest = controller;
+  let data;
+  try {
+    data = await api(`/api/dashboard${refresh ? "?refresh=true" : ""}`, { signal: controller.signal });
+  } catch (err) {
+    if (controller.signal.aborted) return;
+    throw err;
+  }
+  if (controller.signal.aborted) return;
   renderFearGreed(data.fear_greed);
   $("errors").hidden = !data.has_errors;
   $("errors").innerHTML = data.has_errors ? `<h2>数据获取异常</h2><p>${text(data.errors.map(e => `${e.asset}: ${e.message}`).join("；"))}</p>` : "";
   const priceWarning = data.portfolio.price_data_ok ? "" : `<div class="card"><div class="name">缺失价格</div><strong class="yellow">${text(data.portfolio.missing_price_assets.join(", "))}</strong></div>`;
   $("summary").innerHTML = `
-    <div class="card"><div class="name">累计投入</div><strong>${money(data.portfolio.total_cost)}</strong></div>
+    <div class="card"><div class="name">净投入</div><strong>${money(data.portfolio.total_cost)}</strong></div>
     <div class="card"><div class="name">当前市值</div><strong>${money(data.portfolio.total_value)}</strong></div>
-    <div class="card"><div class="name">浮盈浮亏</div><strong class="${colorClass(data.portfolio.total_pnl)}">${money(data.portfolio.total_pnl)}</strong></div>
+    <div class="card"><div class="name">总盈亏</div><strong class="${colorClass(data.portfolio.total_pnl)}">${money(data.portfolio.total_pnl)}</strong></div>
     <div class="card"><div class="name">本次建议投入</div><strong>${money(data.monthly_plan)}</strong></div>
     ${priceWarning}
   `;
@@ -144,30 +158,45 @@ async function load(refresh = false) {
     </div>
   `).join("");
   $("buckets").innerHTML = data.portfolio.buckets.map(x => `
-    <tr><td data-label="仓位">${text(x.bucket_name)}</td><td data-label="投入">${money(x.cost)}</td><td data-label="市值">${money(x.value)}</td><td data-label="盈亏" class="${colorClass(x.pnl)}">${money(x.pnl)}</td><td data-label="收益率">${pct(x.pnl_pct)}</td></tr>
+    <tr><td data-label="仓位">${text(x.bucket_name)}</td><td data-label="净投入">${money(x.cost)}</td><td data-label="市值">${money(x.value)}</td><td data-label="盈亏" class="${colorClass(x.pnl)}">${money(x.pnl)}</td><td data-label="收益率">${pct(x.pnl_pct)}</td></tr>
   `).join("");
   const btcQuote = data.decisions.find(d => d.asset === "BTC")?.metrics?.spot_quote;
   $("assets").innerHTML = data.portfolio.assets.map(x => `
-    <tr><td data-label="资产">${text(x.asset)}</td><td data-label="份额">${fmt(x.shares, 6)}</td><td data-label="成本">${money(x.cost)}</td><td data-label="均价">${money(x.avg_cost)}</td><td data-label="现价">${x.asset === "BTC" && btcQuote ? `${fmt(x.price)} USDT` : money(x.price)}</td><td data-label="市值">${money(x.value)}</td><td data-label="盈亏" class="${colorClass(x.pnl)}">${money(x.pnl)}</td></tr>
+    <tr><td data-label="资产">${text(x.asset)}</td><td data-label="份额">${fmt(x.shares, 6)}</td><td data-label="净投入">${money(x.cost)}</td><td data-label="持仓均价">${money(x.avg_cost)}</td><td data-label="现价">${x.asset === "BTC" && btcQuote ? `${fmt(x.price)} USDT` : money(x.price)}</td><td data-label="市值">${money(x.value)}</td><td data-label="盈亏" class="${colorClass(x.pnl)}">${money(x.pnl)}</td></tr>
   `).join("");
-  await loadPerformance(activePerformanceScope, refresh);
+  if (performanceRequest === currentPerformance) {
+    await loadPerformance(activePerformanceScope, refresh);
+  }
 }
 
 async function loadPerformance(scope, refresh = false) {
+  performanceRequest?.abort();
+  const controller = new AbortController();
+  performanceRequest = controller;
   activePerformanceScope = scope;
   document.querySelectorAll("#performance-tabs button").forEach(btn => {
     btn.classList.toggle("active", btn.dataset.scope === scope);
   });
-  const data = await api(`/api/performance?scope=${encodeURIComponent(scope)}${refresh ? "&refresh=true" : ""}`);
+  let data;
+  try {
+    data = await api(`/api/performance?scope=${encodeURIComponent(scope)}${refresh ? "&refresh=true" : ""}`, {
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (controller.signal.aborted) return;
+    throw err;
+  }
+  if (controller.signal.aborted) return;
   const perfErrors = data.errors || [];
   $("performance-warning").hidden = data.data_ok !== false;
+  const warning = data.cache?.stale ? "更新失败，显示上次成功的曲线" : "收益曲线数据不完整";
   $("performance-warning").textContent = data.data_ok === false
-    ? `收益曲线数据不完整：${perfErrors.map(e => `${e.asset}: ${e.message}`).join("；") || "未知错误"}`
+    ? `${warning}：${perfErrors.map(e => `${e.asset}: ${e.message}`).join("；") || "估值数据不完整"}`
     : "";
   $("performance-summary").innerHTML = `
-    <div><span>累计投入</span><strong>${money(data.summary.cost)}</strong></div>
+    <div><span>净投入</span><strong>${money(data.summary.cost)}</strong></div>
     <div><span>当前市值</span><strong>${money(data.summary.value)}</strong></div>
-    <div><span>浮盈浮亏</span><strong class="${colorClass(data.summary.pnl)}">${money(data.summary.pnl)}</strong></div>
+    <div><span>总盈亏</span><strong class="${colorClass(data.summary.pnl)}">${money(data.summary.pnl)}</strong></div>
     <div><span>收益率</span><strong class="${colorClass(data.summary.pnl_pct)}">${pct(data.summary.pnl_pct)}</strong></div>
   `;
   drawPerformanceChart(data.series || []);
@@ -281,12 +310,12 @@ function drawPerformanceChart(series) {
     costDot.setAttribute("cx", pointX);
     costDot.setAttribute("cy", y(Number(point.cost)));
     hover.removeAttribute("hidden");
-    const pointReturnPct = PerformanceChart.returnPct(point.value, point.cost);
+    const pointReturnPct = point.pnl_pct;
 
     tooltip.innerHTML = `
       <strong>${text(point.date)}</strong>
       <span><i class="tooltip-dot value"></i>组合市值 ${money(point.value)}</span>
-      <span><i class="tooltip-dot cost"></i>累计投入 ${money(point.cost)}</span>
+      <span><i class="tooltip-dot cost"></i>净投入 ${money(point.cost)}</span>
       <span>收益率 <b class="${colorClass(pointReturnPct)}">${pct(pointReturnPct)}</b></span>
     `;
     tooltip.hidden = false;

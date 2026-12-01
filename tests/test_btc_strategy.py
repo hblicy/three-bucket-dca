@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 import requests
 
-from dca_tracker import notify, prices, rules
+from dca_tracker import db, notify, prices, rules
 
 
 class FakeResponse:
@@ -273,7 +273,7 @@ class BtcStrategyTest(unittest.TestCase):
             cache_file = Path(tmpdir) / "btc_halving.json"
             with (
                 patch.object(prices, "BTC_HALVING_CACHE_FILE", cache_file, create=True),
-                patch.object(Path, "write_text", side_effect=OSError("disk full")),
+                patch.object(prices.json, "dump", side_effect=OSError("disk full")),
                 self.assertRaisesRegex(OSError, "disk full"),
             ):
                 prices._write_btc_halving_cache(1_049_000, None)
@@ -283,7 +283,6 @@ class BtcStrategyTest(unittest.TestCase):
     def test_halving_cache_replace_failure_is_not_reported_as_success_and_cleans_temp_file(self):
         with TemporaryDirectory() as tmpdir:
             cache_file = Path(tmpdir) / "btc_halving.json"
-            temp_file = cache_file.with_name(f"{cache_file.name}.{prices.os.getpid()}.tmp")
             with (
                 patch.object(prices, "BTC_HALVING_CACHE_FILE", cache_file, create=True),
                 patch.object(Path, "replace", side_effect=OSError("replace failed")),
@@ -292,7 +291,7 @@ class BtcStrategyTest(unittest.TestCase):
                 prices._write_btc_halving_cache(1_049_000, None)
 
             self.assertFalse(cache_file.exists())
-            self.assertFalse(temp_file.exists())
+            self.assertEqual(list(Path(tmpdir).iterdir()), [])
 
     def test_near_target_unmined_cache_refreshes_on_next_scheduled_update(self):
         resolver = getattr(prices, "_confirmed_2028_halving_time", None)
@@ -589,13 +588,15 @@ class BtcStrategyTest(unittest.TestCase):
         monday = datetime(2028, 1, 3, 16, 0)
 
         with (
+            TemporaryDirectory() as tmpdir,
+            patch.object(db, "DB_PATH", Path(tmpdir) / "dca.db"),
             patch.object(prices, "btc_history", return_value=frame),
             patch("dca_tracker.prices._confirmed_2028_halving_time", create=True, return_value=None),
             patch.object(notify, "_today", return_value=monday),
             patch.object(notify, "is_us_index_signal_due", return_value=False),
-            patch.object(notify, "claim_reminder", return_value=True),
             patch.object(notify, "send_wework_text", return_value=True),
         ):
+            db.init_db()
             result = notify.send_due_reminders()
 
         self.assertEqual(result["sent"], ["BTC"])
@@ -619,6 +620,7 @@ class BtcStrategyTest(unittest.TestCase):
 
         with TemporaryDirectory() as tmpdir:
             with (
+                patch.object(db, "DB_PATH", Path(tmpdir) / "dca.db"),
                 patch.object(prices, "BTC_HALVING_CACHE_FILE", Path(tmpdir) / "btc_halving.json", create=True),
                 patch.object(prices, "btc_history", return_value=frame),
                 patch.object(
@@ -630,9 +632,9 @@ class BtcStrategyTest(unittest.TestCase):
                 patch("requests.get", side_effect=responses),
                 patch.object(notify, "_today", return_value=monday),
                 patch.object(notify, "is_us_index_signal_due", return_value=False),
-                patch.object(notify, "claim_reminder", return_value=True),
                 patch.object(notify, "send_wework_text", return_value=True),
             ):
+                db.init_db()
                 result = notify.send_due_reminders()
 
         self.assertEqual(result["sent"], ["BTC"])

@@ -14,11 +14,15 @@ async function api(path, options = {}) {
   }
   let res = await fetch(path, opts);
   if (res.status === 403 && method === "GET" && path.startsWith("/api/")) {
+    if (readToken && sessionStorage.getItem("dca_read_token") === readToken) {
+      sessionStorage.removeItem("dca_read_token");
+    }
+    if (opts.signal?.aborted) return;
     const token = prompt("请输入读操作 token");
     if (token) {
-      sessionStorage.setItem("dca_read_token", token);
       opts.headers["X-DCA-Read-Token"] = token;
       res = await fetch(path, opts);
+      if (res.ok && !opts.signal?.aborted) sessionStorage.setItem("dca_read_token", token);
     }
   }
   if (!res.ok) {

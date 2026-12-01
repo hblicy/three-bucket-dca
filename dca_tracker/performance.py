@@ -1,16 +1,16 @@
 from __future__ import annotations
 
-from datetime import date, timedelta
-from typing import Literal
+import logging
+from collections import defaultdict
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
 from . import prices
+from .config import BEIJING_TZ
 from .db import connect, rows_to_dicts
-from .portfolio import BUCKET_NAMES, VALID_ASSETS
-
-
-PerformanceScope = Literal["all", "BTC_CYCLE", "CRCL_GROWTH", "US_INDEX_CORE"]
+from .portfolio import ASSET_BUCKETS, BUCKET_NAMES, return_pct, shares_after_trade, trade_amounts
 
 
 def performance(scope: str = "all") -> dict:
@@ -19,40 +19,57 @@ def performance(scope: str = "all") -> dict:
         raise ValueError(f"unknown performance scope: {scope}")
 
     txs = _transactions(scope)
-    if not txs:
-        return _empty_result(scope)
+    end = datetime.now(ZoneInfo(BEIJING_TZ)).date()
+    trades_by_day = defaultdict(list)
+    asset_starts = {}
+    errors = []
+    for tx in txs:
+        asset = tx["asset"].upper()
+        try:
+            day = pd.to_datetime(tx["date"], errors="coerce")
+            if pd.isna(day):
+                raise ValueError("无法解析交易日期")
+            day = day.date()
+        except (TypeError, ValueError, OverflowError):
+            errors.append({"asset": asset, "message": f"交易 #{tx['id']} 日期无效，请在交易记录中修正"})
+            continue
+        if day <= end:
+            trades_by_day[day].append(tx)
+            asset_starts[asset] = min(day, asset_starts.get(asset, day))
+    if not trades_by_day:
+        return {**_empty_result(scope), "data_ok": not errors, "errors": errors}
 
-    start = min(pd.to_datetime(tx["date"]).date() for tx in txs)
-    end = date.today()
-    assets = sorted({tx["asset"].upper() for tx in txs if tx["asset"].upper() in VALID_ASSETS})
-    price_maps, errors = _price_maps(assets, start)
+    start = min(trades_by_day)
+    price_maps, price_errors = _price_maps(asset_starts, end)
+    errors.extend(price_errors)
 
     series = []
+    cost = 0.0
+    buys_usd = 0.0
+    shares_by_asset = dict.fromkeys(sorted(asset_starts), 0.0)
     for day in _date_range(start, end):
-        cost = 0.0
-        value = 0.0
-        shares_by_asset = {asset: 0.0 for asset in assets}
-        for tx in txs:
-            if pd.to_datetime(tx["date"]).date() > day:
-                continue
+        day_key = day.isoformat()
+        for tx in trades_by_day.get(day, ()):
             asset = tx["asset"].upper()
-            amount = float(tx["amount_usd"])
-            shares = float(tx["shares"])
-            if tx["side"] == "sell":
-                amount = -abs(amount)
+            amount, shares = trade_amounts(tx)
             cost += amount
-            shares_by_asset[asset] = shares_by_asset.get(asset, 0.0) + shares
+            if tx["side"] == "buy":
+                buys_usd += amount
+            shares_by_asset[asset] = shares_after_trade(shares_by_asset[asset], shares)
+        value = 0.0
         missing = []
         for asset, shares in shares_by_asset.items():
-            price = price_maps.get(asset, {}).get(day.isoformat())
-            if price is None and abs(shares) > 0:
+            if not shares:
+                continue
+            price = price_maps[asset].get(day_key)
+            if price is None:
                 missing.append(asset)
                 continue
-            value += shares * (price or 0.0)
+            value += shares * price
         pnl = value - cost if not missing else None
-        pnl_pct = pnl / cost * 100 if pnl is not None and cost else None
+        pnl_pct = return_pct(pnl, buys_usd)
         series.append({
-            "date": day.isoformat(),
+            "date": day_key,
             "cost": round(cost, 2),
             "value": round(value, 2) if not missing else None,
             "pnl": round(pnl, 2) if pnl is not None else None,
@@ -60,7 +77,7 @@ def performance(scope: str = "all") -> dict:
             "missing_prices": missing,
         })
 
-    latest = series[-1] if series else {"cost": 0.0, "value": 0.0, "pnl": 0.0, "pnl_pct": 0.0}
+    latest = series[-1]
     return {
         "scope": "all" if scope == "ALL" else scope,
         "title": "总组合" if scope == "ALL" else BUCKET_NAMES[scope],
@@ -77,42 +94,42 @@ def performance(scope: str = "all") -> dict:
 
 
 def _transactions(scope: str) -> list[dict]:
-    where = "UPPER(asset) IN ({})".format(",".join("?" for _ in VALID_ASSETS))
-    params: list[str] = sorted(VALID_ASSETS)
-    if scope != "ALL":
-        where += " AND bucket = ?"
-        params.append(scope)
+    assets = [asset for asset, bucket in ASSET_BUCKETS.items() if scope in {"ALL", bucket}]
+    placeholders = ",".join("?" for _ in assets)
     with connect() as conn:
         rows = conn.execute(
             f"""
-            SELECT date, bucket, asset, side, amount_usd, price, shares
+            SELECT id, date, asset, side, amount_usd, shares
             FROM transactions
-            WHERE {where}
+            WHERE UPPER(asset) IN ({placeholders})
             ORDER BY date ASC, id ASC
             """,
-            tuple(params),
+            assets,
         ).fetchall()
     return rows_to_dicts(rows)
 
 
-def _price_maps(assets: list[str], start: date) -> tuple[dict[str, dict[str, float]], list[dict]]:
+def _price_maps(asset_starts: dict[str, date], end: date) -> tuple[dict[str, dict[str, float]], list[dict]]:
     out: dict[str, dict[str, float]] = {}
     errors: list[dict] = []
-    fetch_start = (start - timedelta(days=7)).isoformat()
-    for asset in assets:
+    fmp_start = prices.fmp_history_start()
+    for asset, start in asset_starts.items():
         symbol = "BTC-USD" if asset == "BTC" else asset
+        fetch_start = start - timedelta(days=7)
+        if asset != "BTC" and start >= fmp_start:
+            fetch_start = max(fetch_start, fmp_start)
         try:
-            hist = prices.history(symbol, start=fetch_start)
-            close = hist["Close"].dropna().copy()
-            close.index = pd.to_datetime(close.index).tz_localize(None).date
-            daily = pd.Series(close.values, index=pd.to_datetime(list(close.index)))
-            all_days = pd.date_range(start=start, end=date.today(), freq="D")
+            hist = prices.history(symbol, start=fetch_start.isoformat())
+            daily = hist["Close"].dropna().copy()
+            daily.index = pd.to_datetime(daily.index).tz_localize(None).normalize()
+            all_days = pd.date_range(start=start, end=end, freq="D")
             filled = daily.reindex(all_days, method="ffill")
             out[asset] = {
                 idx.date().isoformat(): float(value)
                 for idx, value in filled.dropna().items()
             }
         except Exception as exc:
+            logging.getLogger(__name__).warning("Performance prices unavailable: asset=%s", asset, exc_info=True)
             errors.append({"asset": asset, "message": str(exc)})
             out[asset] = {}
     return out, errors

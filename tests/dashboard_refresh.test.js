@@ -12,10 +12,11 @@ const pageScript = indexHtml.match(/<script>([\s\S]*?)<\/script>/)[1];
 const loaders = pageScript.slice(0, pageScript.indexOf("function drawPerformanceChart"));
 const refreshAction = indexHtml.match(/<button onclick="([^"]+)">刷新<\/button>/)[1];
 
-function createPage() {
+function createPage(requestOverride) {
   const requests = [];
   const elements = new Map();
   const context = vm.createContext({
+    AbortController,
     $: (id) => {
       if (!elements.has(id)) elements.set(id, {});
       return elements.get(id);
@@ -25,8 +26,9 @@ function createPage() {
     pct: String,
     text: String,
     drawPerformanceChart: () => {},
-    api: async (url) => {
+    api: async (url, options) => {
       requests.push(url);
+      if (requestOverride) return requestOverride(url, options);
       if (url.startsWith("/api/dashboard")) {
         return {
           has_errors: false,
@@ -73,4 +75,81 @@ test("initial load and switching performance tabs keep using the cache", async (
     "/api/performance?scope=all",
     "/api/performance?scope=US_INDEX_CORE",
   ]);
+});
+
+test("a slow response cannot overwrite the newer selected curve", async () => {
+  let finishFirst;
+  let firstSignal;
+  const page = createPage((url, { signal }) => {
+    if (url.includes("BTC_CYCLE")) {
+      firstSignal = signal;
+      return new Promise(resolve => { finishFirst = resolve; });
+    }
+    return Promise.resolve({ data_ok: true, summary: { cost: 20 }, series: [] });
+  });
+  const first = page.context.loadPerformance("BTC_CYCLE");
+  await page.context.loadPerformance("US_INDEX_CORE");
+  assert.equal(firstSignal.aborted, true);
+  finishFirst({ data_ok: false, summary: { cost: 10 }, series: [] });
+  await first;
+
+  assert.equal(page.elements.get("performance-warning").hidden, true);
+  assert.match(page.elements.get("performance-summary").innerHTML, /<strong>20<\/strong>/);
+});
+
+test("an invalid read token is removed and only a successful replacement is saved", async () => {
+  const common = fs.readFileSync(path.join(__dirname, "../web/static/common.js"), "utf8");
+  const storage = new Map([["dca_read_token", "old-test-value"]]);
+  const replies = [403, 403, 403, 200];
+  const authHeaders = [];
+  let entered = "bad-test-value";
+  const context = vm.createContext({
+    prompt: () => entered,
+    sessionStorage: {
+      getItem: key => storage.get(key),
+      removeItem: key => storage.delete(key),
+      setItem: (key, value) => storage.set(key, value),
+    },
+    fetch: async (url, options) => {
+      authHeaders.push(options.headers["X-DCA-Read-Token"]);
+      const status = replies.shift();
+      return { status, ok: status === 200, text: async () => "Forbidden", json: async () => ({ ok: true }) };
+    },
+  });
+  vm.runInContext(common, context);
+  await assert.rejects(context.api("/api/health"), /Forbidden/);
+  assert.equal(storage.has("dca_read_token"), false);
+  entered = "good-test-value";
+  await context.api("/api/health");
+  assert.deepEqual(authHeaders, ["old-test-value", "bad-test-value", undefined, "good-test-value"]);
+  assert.equal(storage.get("dca_read_token"), "good-test-value");
+});
+
+test("the trade form preserves an edited sale's actual shares and defaults to the Beijing date", () => {
+  const html = fs.readFileSync(path.join(__dirname, "../web/transactions.html"), "utf8");
+  const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+  const fields = new Map([
+    ["tx-form", { reset() {} }],
+    ["bucket", { value: "BTC_CYCLE" }],
+  ]);
+  class BeijingMidnight extends Date {
+    constructor() { super("2026-11-30T16:03:00Z"); }
+  }
+  const context = vm.createContext({
+    Date: BeijingMidnight,
+    $: (id) => {
+      if (!fields.has(id)) fields.set(id, {});
+      return fields.get(id);
+    },
+    scrollTo() {},
+  });
+  vm.runInContext(script.slice(0, script.indexOf("async function del")), context);
+  context.resetForm();
+  assert.equal(fields.get("date").value, "2026-12-01");
+  vm.runInContext(`records = [{
+    id: 1, asset: "CRCL", bucket: "CRCL_GROWTH", side: "sell", date: "2026-11-30",
+    amount_usd: 100, price: 40, shares: -2.450012345
+  }]`, context);
+  context.edit(1);
+  assert.equal(context.formData().shares, 2.450012345);
 });
