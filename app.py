@@ -15,7 +15,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
-from dca_tracker import cache, db, fear_greed, portfolio, prices
+from dca_tracker import cache, db, fear_greed, portfolio, prices, vix
 from dca_tracker.config import HOST, PORT, READ_TOKEN, ROOT, WEWORK_BOT_WEBHOOK, WRITE_TOKEN
 from dca_tracker.db import backup_db, connect, init_db, rows_to_dicts, write_lock
 from dca_tracker.portfolio import VALID_ASSETS, VALID_BUCKETS
@@ -159,11 +159,11 @@ def dashboard(x_dca_read_token: str | None = Header(default=None), refresh: bool
             cache.DASHBOARD_KEY, max_age=cache.DASHBOARD_CACHE_MAX_AGE
         )
         if cached and not cached.get("has_errors"):
-            return {**cached, "fear_greed": fear_greed.snapshot()}
+            return {**cached, "fear_greed": fear_greed.snapshot(), "vix": vix.snapshot()}
     with prices.refresh_market_data(refresh):
         data = cache.refresh_dashboard()
     data["cache"] = {"key": cache.DASHBOARD_KEY, "hit": False}
-    return {**data, "fear_greed": fear_greed.snapshot()}
+    return {**data, "fear_greed": fear_greed.snapshot(), "vix": vix.snapshot()}
 
 
 @app.get("/api/performance")

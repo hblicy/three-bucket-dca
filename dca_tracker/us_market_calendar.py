@@ -89,6 +89,18 @@ def us_market_close(day: date) -> datetime:
     return datetime(day.year, day.month, day.day, close_hour, tzinfo=ZoneInfo("America/New_York"))
 
 
+def last_completed_us_trading_day(now: datetime, *, close_delay: timedelta) -> date:
+    day = now.astimezone(ZoneInfo("America/New_York")).date()
+    close_time = us_market_close(day)
+    if (day.month, day.day) in {(7, 3), (12, 24)}:
+        close_time = close_time.replace(hour=13)
+    if now < close_time + close_delay:
+        day -= timedelta(days=1)
+    while not _is_us_trading_day(day):
+        day -= timedelta(days=1)
+    return day
+
+
 def last_completed_us_month_end(now: datetime) -> date:
     today = now.astimezone(ZoneInfo("America/New_York")).date()
     month_end = last_us_trading_day(today.year, today.month)

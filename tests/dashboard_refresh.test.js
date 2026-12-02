@@ -77,6 +77,45 @@ test("initial load and switching performance tabs keep using the cache", async (
   ]);
 });
 
+test("VIX renders to the left of Fear & Greed and aligns its thresholds with the arc", () => {
+  assert.match(indexHtml, /<div class="market-gauges">[\s\S]*?id="vix-dial"[\s\S]*?id="fear-greed-dial"/);
+  const page = createPage();
+  const css = fs.readFileSync(path.join(__dirname, "../web/static/style.css"), "utf8");
+  const arcStyle = css.match(/\.fear-greed-arc::before\s*\{([^}]+)\}/)[1];
+  // Use the arc's actual colored segments, excluding the gaps between colors.
+  const [red, orange, , yellowGreen, green] = Array.from(
+    arcStyle.matchAll(/#[0-9a-f]{6}\s+(\d+)deg\s+(\d+)deg/g),
+    ([, min, max]) => [Number(min), Number(max)],
+  );
+  for (const [value, signal, tone, label, stale, [min, max]] of [
+    [30, "buy", "fear", "高波动", false, red],
+    [65, "buy", "fear", "高波动", true, red],
+    [29.99, null, "neutral", "中性", false, [orange[0], yellowGreen[1]]],
+    [15.01, null, "neutral", "中性", false, [orange[0], yellowGreen[1]]],
+    [15, "sell", "greed", "低波动", false, green],
+    [9.14, "sell", "greed", "低波动", false, green],
+  ]) {
+    page.context.renderVix({ value, signal, stale, as_of: "2026-12-01" });
+    const html = page.elements.get("vix-dial").innerHTML;
+    const left = Number(html.match(/left:([\d.]+)px/)[1]);
+    const angle = Math.acos((52 - left) / 44) * 180 / Math.PI;
+    assert.ok(angle >= min && angle <= max, `VIX ${value}: marker angle ${angle} outside ${min}–${max}`);
+    assert.ok(html.includes(`fear-greed-reading ${tone}`));
+    assert.ok(html.includes(`<strong>${value.toFixed(2)}</strong><small>${stale ? "上次 · " : ""}${label}</small>`));
+    assert.ok(html.includes("Cboe · 2026-12-01 美东收盘"));
+  }
+});
+
+test("VIX shows the empty reading for unavailable or invalid data", () => {
+  const page = createPage();
+  for (const reading of [undefined, { value: null }, { value: 0 }, { value: -1 }, { value: Infinity }, { value: "30" }]) {
+    page.context.renderVix(reading);
+    const html = page.elements.get("vix-dial").innerHTML;
+    assert.match(html, /<strong>—<\/strong><small>暂无数据<\/small>/);
+    assert.doesNotMatch(html, /fear-greed-marker/);
+  }
+});
+
 test("a slow response cannot overwrite the newer selected curve", async () => {
   let finishFirst;
   let firstSignal;

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>三仓定投计划</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261201-1">
+  <link rel="stylesheet" href="/static/style.css?v=20261202-1">
 </head>
 <body>
 <div class="layout">
@@ -22,10 +22,18 @@
     <header>
       <div><h1>三仓定投计划</h1><p>BTC、CRCL、QQQM + VOO 的统一定投驾驶舱。</p></div>
       <div class="dashboard-header-actions">
-        <div class="fear-greed">
-          <a href="https://alternative.me/crypto/fear-and-greed-index/" target="_blank" rel="noopener noreferrer" title="来源：Alternative.me">恐惧贪婪指数</a>
-          <div class="fear-greed-dial" id="fear-greed-dial" aria-live="polite">
-            <span class="fear-greed-reading"><strong>—</strong><small>暂无数据</small></span>
+        <div class="market-gauges">
+          <div class="fear-greed">
+            <a href="https://www.cboe.com/tradable-products/vix/vix-historical-data/" target="_blank" rel="noopener noreferrer" title="来源：Cboe 美东日收盘">VIX 指数</a>
+            <div class="fear-greed-dial" id="vix-dial" aria-live="polite">
+              <span class="fear-greed-reading"><strong>—</strong><small>暂无数据</small></span>
+            </div>
+          </div>
+          <div class="fear-greed">
+            <a href="https://alternative.me/crypto/fear-and-greed-index/" target="_blank" rel="noopener noreferrer" title="来源：Alternative.me">恐惧贪婪指数</a>
+            <div class="fear-greed-dial" id="fear-greed-dial" aria-live="polite">
+              <span class="fear-greed-reading"><strong>—</strong><small>暂无数据</small></span>
+            </div>
           </div>
         </div>
         <button onclick="load(true).catch(err => alert(err.message))">刷新</button>
@@ -69,8 +77,8 @@
     </section>
   </main>
 </div>
-<script src="/static/common.js?v=20261201-1"></script>
-<script src="/static/performance-chart.js?v=20261201-1"></script>
+<script src="/static/common.js?v=20261202-1"></script>
+<script src="/static/performance-chart.js?v=20261202-1"></script>
 <script>
 const colorClass = (n) => n === null || n === undefined ? "yellow" : Number(n) >= 0 ? "green" : "red";
 let activePerformanceScope = "all";
@@ -98,27 +106,60 @@ function renderDecisionPrice(decision) {
 }
 
 
-function renderFearGreed(reading) {
-  const dial = $("fear-greed-dial");
-  const value = reading?.value;
-  if (!Number.isInteger(value) || value < 0 || value > 100) {
+function renderIndexDial(id, display) {
+  const dial = $(id);
+  if (!display) {
     dial.innerHTML = '<span class="fear-greed-reading"><strong>—</strong><small>暂无数据</small></span>';
     return;
   }
-
-  const label = value < 20 ? "极度恐惧" : value < 40 ? "恐惧" : value < 60 ? "中性" : value <= 80 ? "贪婪" : "极度贪婪";
-  const tone = value < 40 ? "fear" : value < 60 ? "neutral" : "greed";
-  const angle = Math.PI * value / 100;
+  const { value, label, tone, position, title, stale } = display;
+  const angle = Math.PI * position;
   const markerX = 52 - 44 * Math.cos(angle);
   const markerY = 48 - 44 * Math.sin(angle);
-  const status = reading.stale ? "上次 · " + label : label;
+  const status = stale ? "上次 · " + label : label;
   dial.innerHTML = `
     <span class="fear-greed-arc" aria-hidden="true"></span>
     <span class="fear-greed-marker" aria-hidden="true" style="left:${markerX}px;top:${markerY}px"></span>
-    <span class="fear-greed-reading ${tone}" title="Alternative.me · ${text(reading.as_of)} UTC">
+    <span class="fear-greed-reading ${tone}" title="${text(title)}">
       <strong>${value}</strong><small>${status}</small>
     </span>
   `;
+}
+
+function renderFearGreed(reading) {
+  const value = reading?.value;
+  if (!Number.isInteger(value) || value < 0 || value > 100) {
+    return renderIndexDial("fear-greed-dial", null);
+  }
+  const label = value < 20 ? "极度恐惧" : value < 40 ? "恐惧" : value < 60 ? "中性" : value <= 80 ? "贪婪" : "极度贪婪";
+  const tone = value < 40 ? "fear" : value < 60 ? "neutral" : "greed";
+  renderIndexDial("fear-greed-dial", {
+    value, label, tone, position: value / 100, stale: reading.stale,
+    title: `Alternative.me · ${reading.as_of} UTC`,
+  });
+}
+
+function renderVix(reading) {
+  const value = reading?.value;
+  if (!Number.isFinite(value) || value <= 0) {
+    return renderIndexDial("vix-dial", null);
+  }
+  const label = reading.signal === "buy" ? "高波动" : reading.signal === "sell" ? "低波动" : "中性";
+  const tone = reading.signal === "buy" ? "fear" : reading.signal === "sell" ? "greed" : "neutral";
+  const sellLevel = 15;
+  const buyLevel = 30;
+  const range = buyLevel - sellLevel;
+  // Keep the threshold markers inside the red and green segments, clear of the gaps.
+  let angle = 39 + (141 - 39) * (buyLevel - value) / range;
+  if (reading.signal === "buy") {
+    angle = 32 * Math.max(0, 1 - (value - buyLevel) / range);
+  } else if (reading.signal === "sell") {
+    angle = 180 - 32 * value / sellLevel;
+  }
+  renderIndexDial("vix-dial", {
+    value: value.toFixed(2), label, tone, position: angle / 180, stale: reading.stale,
+    title: `Cboe · ${reading.as_of} 美东收盘`,
+  });
 }
 
 async function load(refresh = false) {
@@ -135,6 +176,7 @@ async function load(refresh = false) {
     throw err;
   }
   if (controller.signal.aborted) return;
+  renderVix(data.vix);
   renderFearGreed(data.fear_greed);
   $("errors").hidden = !data.has_errors;
   $("errors").innerHTML = data.has_errors ? `<h2>数据获取异常</h2><p>${text(data.errors.map(e => `${e.asset}: ${e.message}`).join("；"))}</p>` : "";
