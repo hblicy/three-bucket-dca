@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>规则说明 - 三仓定投计划</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261202-1">
+  <link rel="stylesheet" href="/static/style.css?v=20261221-1">
 </head>
 <body>
 <div class="layout">
@@ -14,6 +14,7 @@
     <nav>
       <a href="/">总览</a>
       <a href="/transactions">交易记录</a>
+      <a href="/btc-simulation">BTC 模拟</a>
       <a href="/settings">设置</a>
       <a class="active" href="/rules">规则说明</a>
     </nav>
@@ -194,7 +195,7 @@
     </section>
   </main>
 </div>
-<script src="/static/common.js?v=20261202-1"></script>
+<script src="/static/common.js?v=20261221-1"></script>
 <script>
 function renderBtcThresholds(data) {
   const btc = (data.decisions || []).find(item => item.asset === "BTC");

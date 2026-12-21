@@ -245,7 +245,9 @@ textarea { grid-column: span 2; min-height: 38px; }
 pre { white-space: pre-wrap; color: var(--muted); }
 @media (max-width: 980px) {
   .layout { display: block; }
-  aside { position: static; }
+  aside { position: static; padding: 16px; }
+  nav { display: flex; flex-wrap: wrap; margin-top: 12px; gap: 3px; }
+  nav a { padding: 7px; font-size: 14px; }
   main { padding: 18px; }
   header { flex-direction: column; }
   .grid, .grid.two { grid-template-columns: 1fr; }

@@ -23,7 +23,7 @@ test("performance page assets use the same cache version", () => {
   assert.ok(styleVersion, "style.css should have a cache version");
   assert.equal(commonVersion, styleVersion);
   assert.equal(chartVersion, styleVersion);
-  for (const file of ["rules.html", "settings.html", "transactions.html"]) {
+  for (const file of ["rules.html", "settings.html", "transactions.html", "btc-simulation.html"]) {
     const page = fs.readFileSync(path.join(__dirname, "../web", file), "utf8");
     assert.ok(page.includes(`/static/style.css?v=${styleVersion}`));
     assert.ok(page.includes(`/static/common.js?v=${commonVersion}`));

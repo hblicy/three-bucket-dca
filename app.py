@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import logging
 import secrets
+import sqlite3
 import threading
 import uuid
 from collections import OrderedDict
@@ -10,12 +12,12 @@ from ipaddress import ip_address
 from time import monotonic
 
 import uvicorn
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
-from dca_tracker import cache, db, fear_greed, portfolio, prices, vix
+from dca_tracker import btc_simulation, cache, db, fear_greed, portfolio, prices, vix
 from dca_tracker.config import HOST, PORT, READ_TOKEN, ROOT, WEWORK_BOT_WEBHOOK, WRITE_TOKEN
 from dca_tracker.db import backup_db, connect, init_db, rows_to_dicts, write_lock
 from dca_tracker.portfolio import VALID_ASSETS, VALID_BUCKETS
@@ -143,6 +145,25 @@ def settings_page():
 @app.get("/rules")
 def rules_page():
     return FileResponse(WEB_DIR / "rules.html")
+
+
+@app.get("/btc-simulation")
+def btc_simulation_page():
+    return FileResponse(WEB_DIR / "btc-simulation.html")
+
+
+@app.get("/api/btc-simulation")
+def btc_simulation_report(response: Response, x_dca_read_token: str | None = Header(default=None)):
+    require_read_token(x_dca_read_token)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return btc_simulation.simulate()
+    except sqlite3.Error as exc:
+        logging.exception("BTC simulation ledger read failed")
+        raise HTTPException(status_code=503, detail="无法读取 BTC 交易账本") from exc
+    except RuntimeError as exc:
+        logging.exception("BTC simulation failed")
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @app.get("/api/health")
