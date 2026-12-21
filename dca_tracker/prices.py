@@ -97,25 +97,30 @@ def _fetch_fmp_history(symbol: str) -> pd.DataFrame:
 def _fetch_binance_history() -> pd.DataFrame:
     end = int(_utc_now().timestamp() * 1000)
     cursor = int(datetime(2011, 1, 1, tzinfo=timezone.utc).timestamp() * 1000)
+    return _binance_klines(cursor, end, "1d")
+
+
+def _binance_klines(cursor: int, end: int, interval: str) -> pd.DataFrame:
+    step, label = {"1d": (86_400_000, "历史日线"), "4h": (14_400_000, "4小时线")}[interval]
     records = []
     while cursor <= end:
         try:
             response = requests.get("https://data-api.binance.vision/api/v3/klines", params={
-                "symbol": "BTCUSDT", "interval": "1d", "startTime": cursor, "endTime": end, "limit": 1000,
+                "symbol": "BTCUSDT", "interval": interval, "startTime": cursor, "endTime": end, "limit": 1000,
             }, timeout=20)
             response.raise_for_status()
             rows = response.json()
         except (requests.RequestException, ValueError) as exc:
-            raise RuntimeError(f"Binance BTCUSDT 历史日线下载失败：{type(exc).__name__}") from exc
+            raise RuntimeError(f"Binance BTCUSDT {label}下载失败：{type(exc).__name__}") from exc
         if not isinstance(rows, list):
-            raise RuntimeError("Binance BTCUSDT 历史日线响应格式无效")
+            raise RuntimeError(f"Binance BTCUSDT {label}响应格式无效")
         if not rows:
             break
         for row in rows:
             if not isinstance(row, list) or len(row) < 7:
                 raise RuntimeError("Binance BTCUSDT K线字段不足")
             stamp = _positive_real(row[0])
-            if stamp is None or stamp < cursor or stamp > end or stamp % 86_400_000:
+            if stamp is None or stamp < cursor or stamp > end or stamp % step:
                 raise RuntimeError("Binance BTCUSDT K线日期无效或分页未前进")
             values = [None if isinstance(value, bool) else _positive_float(value) for value in row[1:5]]
             try:
@@ -124,14 +129,14 @@ def _fetch_binance_history() -> pd.DataFrame:
                 raise RuntimeError("Binance BTCUSDT K线成交量无效") from exc
             if any(value is None for value in values) or not np.isfinite(volume) or volume < 0:
                 raise RuntimeError("Binance BTCUSDT K线价格或成交量无效")
-            if records and stamp != records[-1][0] + 86_400_000:
+            if records and stamp != records[-1][0] + step:
                 raise RuntimeError("Binance BTCUSDT K线日期缺失、重复或倒序")
             records.append((int(stamp), *values, volume))
-        cursor = records[-1][0] + 86_400_000
+        cursor = records[-1][0] + step
         if len(rows) < 1000:
             break
     if not records:
-        raise RuntimeError("Binance BTCUSDT 历史日线为空")
+        raise RuntimeError(f"Binance BTCUSDT {label}为空")
     frame = pd.DataFrame(records, columns=["Date", "Open", "High", "Low", "Close", "Volume"])
     frame["Date"] = pd.to_datetime(frame["Date"], unit="ms", utc=True).dt.tz_localize(None)
     return frame.set_index("Date")
@@ -748,7 +753,10 @@ def _block_reward(
 
 
 def btc_indicators() -> pd.DataFrame:
-    df = btc_history()
+    return _btc_indicators_from_history(btc_history(), _confirmed_2028_halving_time())
+
+
+def _btc_indicators_from_history(df: pd.DataFrame, confirmed_2028_halving_time: pd.Timestamp | None) -> pd.DataFrame:
     out = df[["Date", "Price"]].copy()
 
     ma_days = 200 * 7
@@ -766,7 +774,6 @@ def btc_indicators() -> pd.DataFrame:
     out["exp_growth"] = 10 ** (5.84 * np.log10(out["Age_Days"]) - 17.01)
     out["ahr999"] = (out["Price"] / out["cost_200d"]) * (out["Price"] / out["exp_growth"])
 
-    confirmed_2028_halving_time = _confirmed_2028_halving_time()
     reward_times = out["Date"].copy()
     if confirmed_2028_halving_time is not None:
         halving_day = confirmed_2028_halving_time.normalize()

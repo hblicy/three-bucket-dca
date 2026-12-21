@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BTC 模拟 - 三仓定投计划</title>
+  <link rel="stylesheet" href="/static/style.css?v=20261221-1">
+  <style>
+    main { min-width: 0; max-width: 1200px; width: 100%; font-variant-numeric: tabular-nums; }
+    h2 { font-size: 18px; }
+    p, details { font-size: 14px; line-height: 1.65; }
+    header button { flex: none; }
+    summary { cursor: pointer; }
+    #status { margin-bottom: 16px; }
+    #ledger { margin: 0 0 14px; }
+    #plans { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-bottom: 18px; }
+    .plan { border-top: 3px solid var(--muted); margin: 0; }
+    .plan:first-child { border-top-color: var(--blue); }
+    .plan strong { font-size: clamp(18px, 2.3vw, 28px); }
+    .plan h2, .metric { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+    .metric { padding-top: 11px; flex-wrap: wrap; }
+    .metric span { color: var(--muted); font-size: 14px; }
+    .metric b { font-weight: 500; }
+    .valuation { margin: 16px 0 4px; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
+    #signal { border-left: 3px solid var(--blue); }
+    @media (max-width: 980px) {
+      header { flex-direction: row; }
+      #events { margin-top: 14px; }
+    }
+    @media (max-width: 760px) {
+      #plans { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+      .baseline { grid-column: 1 / -1; display: grid; grid-template-columns: 1fr 1fr; column-gap: 18px; }
+      .baseline h2, .baseline .valuation { grid-column: 1 / -1; }
+      .baseline .valuation { flex-direction: row; margin-top: 0; }
+      .plan { padding: 12px 10px; min-width: 0; }
+      .metric { flex-direction: column; gap: 3px; }
+      .metric b { font-size: 14px; }
+      .plan h2 { font-size: 16px; }
+      .plan strong { font-size: clamp(14px, 4.6vw, 22px); overflow-wrap: anywhere; }
+    }
+  </style>
+</head>
+<body>
+<div class="layout">
+  <aside>
+    <div class="brand">三仓定投计划</div>
+    <div class="module">DCA Tracker</div>
+    <nav>
+      <a href="/">总览</a>
+      <a href="/transactions">交易记录</a>
+      <a class="active" href="/btc-simulation">BTC 模拟</a>
+      <a href="/settings">设置</a>
+      <a href="/rules">规则说明</a>
+    </nav>
+  </aside>
+  <main>
+    <header>
+      <div>
+        <h1>BTC 模拟</h1>
+        <p>只读重放实际买入，不下单、不写账、不发送提醒。</p>
+      </div>
+      <button id="refresh">重新计算</button>
+    </header>
+    <p id="status" role="status"></p>
+    <div id="results" hidden>
+      <p id="ledger"></p>
+      <section id="plans" aria-label="方案对比"></section>
+      <section id="signal" class="panel"></section>
+      <section class="panel">
+        <h2>模拟交易</h2>
+        <p>仅列出减仓和买回，正数为增加，负数为减少。每次减仓的资金独立核算。</p>
+        <div class="table-wrap" id="events"></div>
+      </section>
+    </div>
+    <details class="panel">
+      <summary>买回条件与计算口径</summary>
+      <p>三组均从 2026-01-04 空仓开始，计入相同的实际买入。原动态定投基准一直持有，不减仓。相对基准的差额按 BTC 市值加剩余现金计算。</p>
+      <p>E 和 B 每周一北京时间 16:00 对比已收盘的 UTC 周线与 50 周均线。持平时沿用上一次方向。从上方跌到下方时卖出模拟持仓的 65%，持续在下方不重复卖。卖出下一周起才能使用该笔资金。</p>
+      <p>E 主方案按距历史高点的跌幅买回。跌幅达到 50% 且 DCA Score ≤ P25 时用 10%，达到 60% 用 20%，达到 65% 且分数 ≤ P10 用 25%，达到 70% 用 25%，达到 75% 用 20%。周线重新站上 MA50 时一次买回全部余款。</p>
+      <p>B 对照组在跌幅达到 60%、70%、75% 时各买回三分之一，不随 MA50 买回。两组都按每笔卖出净额分配，每档只用一次，可同时触发多档。</p>
+      <p>币安现货 BTCUSDT 自 2017-08-17 的 UTC 日收盘价用于计算历史高点和指标。周一以 16:00 前最后一根已收盘的 4 小时线更新跌幅和分数，用下一根开盘价模拟成交。模拟买卖单边费率 0.1%，未计滑点和现金利息，1 USDT 约合 1 美元。</p>
+      <p>账本只有日期。每天 16:00 按记录金额和数量计入买入，同日先处理模拟交易。今天 16:00 前已录入的买入暂按最新价格估值。收益率为总资产相对累计买入金额的盈亏比例。最大回撤按扣除外部入金影响的单位净值计算，采用 4 小时高低价，同一根线内保守假设先到高点再到低点。</p>
+    </details>
+  </main>
+</div>
+<script src="/static/common.js?v=20261221-1"></script>
+<script>
+function signed(n, digits = 2) {
+  return (n > 0 ? "+" : "") + fmt(n, digits);
+}
+
+function planCard(a) {
+  const baseline = a.plan === "baseline";
+  const title = baseline ? "原动态定投" : a.plan === "E" ? "E 主方案" : "B 对照组";
+  return `<article class="panel plan${baseline ? " baseline" : ""}">
+    <h2>${title}${baseline ? '<span class="tag">基准</span>' : ""}</h2>
+    <div class="metric valuation"><span>总资产</span><strong>${money(a.value)}</strong></div>
+    <div class="metric"><span>收益率</span><b class="${a.return_pct < 0 ? 'red' : 'green'}">${pct(a.return_pct)}</b></div>
+    <div class="metric"><span>最大回撤</span><b>${pct(a.drawdown_pct)}</b></div>
+    <div class="metric"><span>持有 BTC</span><b>${fmt(a.btc, 8)}</b></div>
+    <div class="metric"><span>待买回 USDT</span><b>${fmt(a.cash)}</b></div>
+    ${baseline ? "" : `<div class="metric"><span>较基准（美元）</span><b class="${a.vs_baseline < 0 ? "red" : "green"}">${signed(a.vs_baseline)}</b></div>`}
+  </article>`;
+}
+
+function renderEvents(accounts) {
+  const rows = accounts.flatMap(a => a.events.map(event => ({...event, plan: a.plan})));
+  if (!rows.length) return "<p>尚未触发减仓或买回。</p>";
+  const columns = ["日期", "方案", "触发条件", "成交价", "BTC 变化", "USDT 变化", "减仓批次"];
+  const body = rows.sort((a, b) => b.day.localeCompare(a.day) || b.plan.localeCompare(a.plan)
+    || b.lot.localeCompare(a.lot)).map(e => {
+    const values = [e.day, e.plan, e.reason, fmt(e.price), signed(e.btc, 8), signed(e.cash), e.lot];
+    return "<tr>" + values.map((v, i) => `<td data-label="${columns[i]}">${text(v)}</td>`).join("") + "</tr>";
+  });
+  return `<table><thead><tr>${columns.map(c => `<th>${c}</th>`).join("")}</tr></thead><tbody>${body.join("")}</tbody></table>`;
+}
+
+async function refreshSimulation() {
+  $("refresh").disabled = true;
+  $("results").hidden = true;
+  $("status").className = "";
+  $("status").textContent = "正在读取账本和币安行情，计算三组结果…";
+  try {
+    const data = await api("/api/btc-simulation");
+    if (!data.count) {
+      $("status").textContent = `自 ${data.start} 暂无 BTC 买入，请核对交易记录。`;
+      return;
+    }
+    $("status").textContent = `北京时间 ${data.as_of}　·　BTC / USDT ${fmt(data.price)}　·　行情缓存 60 秒`;
+    $("ledger").textContent = `${data.start} 起共 ${data.count} 笔买入，累计投入 ${money(data.principal)}，最后买入 ${data.last_buy}。` +
+      (data.excluded ? `未纳入 ${data.excluded} 笔非买入记录。` : "");
+    $("plans").innerHTML = [...data.accounts, data.baseline].map(planCard).join("");
+    const s = data.signal;
+    $("signal").innerHTML = s ? `<h2>${text(s.day)} 周一信号</h2>
+      <p>上周收盘 ${fmt(s.weekly)}　·　MA50 ${fmt(s.ma50)}　·　${s.weekly < s.ma50 ? "均线下方" : s.weekly > s.ma50 ? "均线上方" : "与均线持平"}</p>
+      <p>周一信号价 ${fmt(s.snapshot)}，较历史最高日收盘价 ${fmt(s.peak)} 变化 ${pct(-s.drop)}。</p>` : "等待首个周一信号";
+    $("events").innerHTML = renderEvents(data.accounts);
+    $("results").hidden = false;
+  } catch (err) {
+    $("status").className = "red";
+    $("status").textContent = "模拟失败，" + err.message;
+  } finally {
+    $("refresh").disabled = false;
+  }
+}
+$("refresh").addEventListener("click", refreshSimulation);
+refreshSimulation();
+</script>
+</body>
+</html>

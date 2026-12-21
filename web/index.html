@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>三仓定投计划</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261202-1">
+  <link rel="stylesheet" href="/static/style.css?v=20261221-1">
 </head>
 <body>
 <div class="layout">
@@ -14,6 +14,7 @@
     <nav>
       <a class="active" href="/">总览</a>
       <a href="/transactions">交易记录</a>
+      <a href="/btc-simulation">BTC 模拟</a>
       <a href="/settings">设置</a>
       <a href="/rules">规则说明</a>
     </nav>
@@ -77,8 +78,8 @@
     </section>
   </main>
 </div>
-<script src="/static/common.js?v=20261202-1"></script>
-<script src="/static/performance-chart.js?v=20261202-1"></script>
+<script src="/static/common.js?v=20261221-1"></script>
+<script src="/static/performance-chart.js?v=20261221-1"></script>
 <script>
 const colorClass = (n) => n === null || n === undefined ? "yellow" : Number(n) >= 0 ? "green" : "red";
 let activePerformanceScope = "all";
